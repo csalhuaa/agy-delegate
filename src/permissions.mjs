@@ -12,7 +12,7 @@ export function denyRules(cfg, home = os.homedir()) {
   return rules;
 }
 
-/** settings de sesión: perfil del modo + workspace de confianza = snapshot + deny de credenciales. */
+/** settings de sesión: perfil del modo + workspace de confianza (el repo, o la copia) + deny de credenciales del perfil de usuario (fuera del proyecto; .env y la configuración del proyecto no se bloquean). */
 export function buildAgySettings(cfg, mode, ws, home) {
   return {
     ...cfg.profiles[mode].settings, enableTerminalSandbox: sandboxEnabled(cfg),
@@ -26,7 +26,7 @@ export const sandboxEnabled = (cfg) => cfg.profiles.sandbox?.enabled !== false;
 /** Flags de agy para el modo, con --sandbox solo si el sandbox está activado. */
 export const agyFlags = (cfg, mode) => [...(sandboxEnabled(cfg) ? ['--sandbox'] : []), ...cfg.profiles[mode].flags];
 
-/** Rutas absolutas usadas por las herramientas fuera del snapshot (visibilidad, no bloqueo). */
+/** Rutas absolutas usadas por las herramientas fuera del workspace (visibilidad, no bloqueo). */
 export function outsideWorkspacePaths(toolCalls, allowedRoots) {
   const roots = allowedRoots.filter(Boolean).map((r) => r.toLowerCase().replace(/\//g, '\\').replace(/\\+$/, ''));
   const found = new Set();

@@ -68,7 +68,8 @@ export function queryUsage({ agyCmd, env, cwd, model, settingsPath }) {
 export function quotaCheck(policy, group, usage, now = Date.now()) {
   const g = policy.groups[group];
   const buckets = usage.groups[g.usageGroup];
-  if (!buckets) return { ok: true, warnings: [`/usage no informa del grupo "${g.usageGroup}"`], summary: '?' };
+  // Sin datos del grupo no hay control de cuota: falla cerrado (igual que si /usage no respondiera).
+  if (!buckets || !Object.keys(buckets).length) return { ok: false, unknown: true, blocked: [`/usage no informa del grupo "${g.usageGroup}"`], warnings: [], summary: '?' };
   const blocked = [];
   const warnings = [];
   for (const [win, b] of Object.entries(buckets)) {

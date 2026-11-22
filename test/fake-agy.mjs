@@ -24,7 +24,7 @@ if (opt('--print') === '/usage') {
   process.stdout.write(JSON.stringify({
     conversation_id: '', status: 'SUCCESS', response: '', usage: { total_tokens: 0 },
     command: { name: 'usage', data: { groups: [
-      { name: 'Gemini Models', buckets: [b('gemini-weekly', 'weekly', f.geminiWeekly ?? 0.9, week), b('gemini-5h', '5h', after && f.gemini5hAfter != null ? f.gemini5hAfter : (f.gemini5h ?? 0.9), soon)] },
+      ...(f.omitGemini ? [] : [{ name: 'Gemini Models', buckets: [b('gemini-weekly', 'weekly', f.geminiWeekly ?? 0.9, week), b('gemini-5h', '5h', after && f.gemini5hAfter != null ? f.gemini5hAfter : (f.gemini5h ?? 0.9), soon)] }]),
       { name: 'Claude and GPT models', buckets: [b('3p-weekly', 'weekly', 1, week)] },
       { name: 'Gemini 4 Argon', buckets: [b('argon', 'weekly', f.argon ?? 0.95, week)] },
     ] } },
@@ -72,6 +72,7 @@ log('URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateCon
 if (E.FAKE_AGY_SLEEP) await sleep(Number(E.FAKE_AGY_SLEEP));
 
 for (const [rel, content] of Object.entries(JSON.parse(E.FAKE_AGY_WRITE ?? '{}'))) {
+  if (content === null) { fs.rmSync(path.join(process.cwd(), rel), { force: true }); continue; } // null = borrar
   fs.mkdirSync(path.dirname(path.join(process.cwd(), rel)), { recursive: true });
   fs.writeFileSync(path.join(process.cwd(), rel), content);
 }

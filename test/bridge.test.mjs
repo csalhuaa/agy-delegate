@@ -25,6 +25,10 @@ function sandbox() {
   return { root, repo, state: path.join(root, 'state'), agyHome: path.join(root, 'agyhome'), argsOut: path.join(root, 'args.json') };
 }
 
+// Misma ruta (Windows: sin distinguir mayúsculas ni separadores; resuelve nombres cortos 8.3).
+const same = (a, b) => fs.realpathSync.native(a).toLowerCase() === fs.realpathSync.native(b).toLowerCase();
+const git = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' });
+
 function envFor(sb, extra = {}) {
   return {
     ...process.env, AGY_BRIDGE_STATE: sb.state, AGY_BRIDGE_AGY_HOME: sb.agyHome,
@@ -53,7 +57,8 @@ describe('sesiones nuevas y reanudadas', () => {
   let sb;
   before(() => { sb = sandbox(); });
 
-  test('start: delega, verifica evidencia y aísla el original', () => {
+  test('start (modo directo por defecto): trabaja en el repo real sin tocar índice, HEAD ni cambios previos', () => {
+    const gitBefore = [git(sb.repo, 'status', '--porcelain'), git(sb.repo, 'rev-parse', 'HEAD'), fs.readFileSync(path.join(sb.repo, '.git', 'index')).toString('base64')];
     const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'demo', '--task', 'Encuentra el bug de sum', '--kind', 'bug-hunt'], { FAKE_AGY_REPORT: goodReport(), GEMINI_API_KEY: 'should-not-leak' });
     assert.equal(r.code, 0, r.err + r.out);
     assert.match(r.out, /veredicto: corroborated \(1\/1/);
@@ -70,12 +75,15 @@ describe('sesiones nuevas y reanudadas', () => {
     assert.equal(a.argv[a.argv.indexOf('--model') + 1], 'gemini-4-neon-medium');
     assert.ok(!a.argv.includes('--conversation'));
     assert.equal(a.sawGeminiKey, false, 'GEMINI_API_KEY no debe llegar a agy');
-    // Snapshot: sin secretos ni ignorados, con archivos no rastreados; cwd != original
-    assert.notEqual(path.resolve(a.cwd), path.resolve(sb.repo));
-    assert.ok(!fs.existsSync(path.join(a.cwd, '.env')));
-    assert.ok(!fs.existsSync(path.join(a.cwd, 'ignored.txt')));
-    assert.ok(fs.existsSync(path.join(a.cwd, 'untracked.js')));
+    // Modo directo: cwd = el repo real, con su .env y sus archivos sin seguimiento.
+    assert.equal(same(a.cwd, sb.repo), true);
+    assert.ok(fs.existsSync(path.join(a.cwd, '.env')));
+    assert.ok(!a.settings.permissions.deny.some((r) => /\.env/.test(r)), 'el puente no bloquea .env del proyecto');
+    assert.match(r.out, /cambios del turno en el repo: ninguno/);
+    assert.ok(!fs.existsSync(path.join(sb.state, 'ws', 'demo')), 'no hay copia');
+    assert.deepEqual([git(sb.repo, 'status', '--porcelain'), git(sb.repo, 'rev-parse', 'HEAD'), fs.readFileSync(path.join(sb.repo, '.git', 'index')).toString('base64')], gitBefore, 'status, HEAD e índice intactos');
     const s = session(sb, 'demo');
+    assert.equal(s.isolation, 'direct');
     assert.match(s.conversationId, /^[0-9a-f-]{36}$/);
     assert.equal(s.turns, 1);
     const l = ledger(sb).at(-1);
@@ -154,14 +162,14 @@ describe('sesiones nuevas y reanudadas', () => {
     assert.equal(cli(sb, ['outcome', runId, '--result', 'accepted', '--note', 'correcto']).code, 0);
     const r = cli(sb, ['stats']);
     // los turnos de continue heredan el kind de la sesión
-    assert.match(r.out, /bug-hunt · read · gemini-4-neon-medium: \d+ ejec .*aceptado 1/);
+    assert.match(r.out, /bug-hunt · read · Gemini 4 Neon \(Medium\): \d+ ejec .*aceptado 1/, 'agrupa por el modelo confirmado en el log');
   });
 });
 
 describe('obsolescencia del snapshot', () => {
   test('cambio en el original bloquea continue; --refresh lo sincroniza y lo comunica', () => {
     const sb = sandbox();
-    assert.equal(cli(sb, ['start', '--repo', sb.repo, '--session', 's', '--task', 'x'], { FAKE_AGY_REPORT: goodReport() }).code, 0);
+    assert.equal(cli(sb, ['start', '--repo', sb.repo, '--isolation', 'copy', '--session', 's', '--task', 'x'], { FAKE_AGY_REPORT: goodReport() }).code, 0);
     fs.writeFileSync(path.join(sb.repo, 'src', 'app.js'), 'export function sum(a, b) {\n  return a + b;\n}\n');
     const r1 = cli(sb, ['continue', '--session', 's', '--task', 'x']);
     assert.equal(r1.code, 8);
@@ -279,6 +287,41 @@ describe('permisos, modelo e integridad', () => {
     assert.equal(ledger(sb).at(-1).status, 'model_unverified');
   });
 
+  test('variante distinta de la pedida: se confirma la real, se avisa y stats la usa', () => {
+    const sb = sandbox();
+    const r = cli(sb, ['start', '--repo', sb.repo, '--task', 'x', '--kind', 'impl', '--mode', 'write'], { FAKE_AGY_LABEL: 'Gemini 4 Neon (Low)', FAKE_AGY_REPORT: goodReport() });
+    assert.equal(r.code, 0, r.out + r.err);
+    assert.match(r.out, /Gemini 4 Neon \(Low\) ✓ ⚠ pedido gemini-4-neon-high/);
+    assert.match(r.out, /el log confirma Gemini 4 Neon \(Low\), distinto del modelo pedido/);
+    const run = lastRun(sb);
+    assert.equal(run.model.variant, 'low');
+    assert.equal(run.model.variantMatch, false);
+    assert.equal(ledger(sb).at(-1).modelActual, 'Gemini 4 Neon (Low)');
+  });
+
+  test('/usage sin el grupo del modelo elegido: falla cerrado, sin lanzar agy', () => {
+    const sb = sandbox();
+    const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'ng', '--task', 'x'], { FAKE_AGY_USAGE: JSON.stringify({ omitGemini: true }), FAKE_AGY_REPORT: goodReport() });
+    assert.equal(r.code, 9, r.out + r.err);
+    assert.match(r.err, /no informa del grupo "Gemini Models"/);
+    assert.ok(!fs.existsSync(sb.argsOut));
+  });
+
+  test('trabajo secuencial: un segundo turno sobre el mismo repo espera (otra sesión: ocupado)', async () => {
+    const sb = sandbox();
+    const child = spawn(process.execPath, [BIN, 'start', '--repo', sb.repo, '--session', 'a1', '--task', 'x'], { env: envFor(sb, { FAKE_AGY_SLEEP: '8000', FAKE_AGY_REPORT: goodReport() }) });
+    const lockDir = path.join(sb.state, 'sessions');
+    for (let i = 0; i < 100; i++) {
+      if (fs.existsSync(lockDir) && fs.readdirSync(lockDir).some((f) => /^repo-.*\.lock$/.test(f))) break;
+      await new Promise((res) => setTimeout(res, 100));
+    }
+    const busy = cli(sb, ['start', '--repo', sb.repo, '--session', 'a2', '--task', 'x'], { FAKE_AGY_REPORT: goodReport() });
+    assert.equal(busy.code, 6, busy.out + busy.err);
+    assert.match(busy.err, /El repo .* \(otro turno de agy, verify o revert\) está en uso/);
+    await new Promise((res) => child.on('close', res));
+    assert.equal(cli(sb, ['continue', '--session', 'a1', '--task', 'x'], { FAKE_AGY_REPORT: goodReport() }).code, 0, 'liberado al terminar');
+  });
+
   test('permiso efectivo distinto del solicitado: abortado pronto', () => {
     const sb = sandbox();
     const t0 = Date.now();
@@ -288,17 +331,17 @@ describe('permisos, modelo e integridad', () => {
     assert.ok(Date.now() - t0 < 15000);
   });
 
-  test('escritura en modo lectura: queda en el snapshot y se reporta', () => {
+  test('escritura en modo lectura (modo copia): queda en el snapshot y se reporta', () => {
     const sb = sandbox();
-    const r = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { FAKE_AGY_WRITE: JSON.stringify({ 'src/app.js': 'hacked' }), FAKE_AGY_REPORT: goodReport() });
+    const r = cli(sb, ['start', '--repo', sb.repo, '--isolation', 'copy', '--task', 'x'], { FAKE_AGY_WRITE: JSON.stringify({ 'src/app.js': 'hacked' }), FAKE_AGY_REPORT: goodReport() });
     assert.equal(r.code, 0);
     assert.match(r.out, /modificó archivos en modo lectura/);
     assert.match(fs.readFileSync(path.join(sb.repo, 'src', 'app.js'), 'utf8'), /a - b/);
   });
 
-  test('escritura fuera del snapshot se detecta', () => {
+  test('escritura fuera del snapshot se detecta (modo copia)', () => {
     const sb = sandbox();
-    const r = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { FAKE_AGY_ESCAPE_WRITE: path.join(sb.repo, 'pwned.txt'), FAKE_AGY_REPORT: goodReport() });
+    const r = cli(sb, ['start', '--repo', sb.repo, '--isolation', 'copy', '--task', 'x'], { FAKE_AGY_ESCAPE_WRITE: path.join(sb.repo, 'pwned.txt'), FAKE_AGY_REPORT: goodReport() });
     assert.match(r.out, /el repo original cambió durante la ejecución \(pwned\.txt\)/);
   });
 });
@@ -337,27 +380,71 @@ describe('evidencias y afirmaciones', () => {
 });
 
 describe('modo escritura', () => {
-  test('cambios capturados por git, verificación local y parche aplicable', () => {
+  test('modo directo: el diff del turno excluye los cambios previos del usuario; verify y revert', () => {
     const sb = sandbox();
-    const rep = goodReport({ changes: [{ path: 'src/app.js', description: 'usar suma' }], findings: [] });
+    // Estado previo del usuario: archivo seguido modificado sin commit, otro preparado, un no seguido y un borrado.
+    fs.writeFileSync(path.join(sb.repo, 'README.md'), '# demo\nnota del usuario sin commit\n');
+    fs.writeFileSync(path.join(sb.repo, 'staged.txt'), 'preparado\n');
+    git(sb.repo, 'add', 'staged.txt');
+    fs.rmSync(path.join(sb.repo, '.gitignore'));
+    const snap = () => [git(sb.repo, 'status', '--porcelain'), git(sb.repo, 'diff', '--cached'), git(sb.repo, 'rev-parse', 'HEAD')];
+    const userState = snap();
+    const rep = goodReport({ changes: [{ path: 'src/app.js', description: 'usar suma' }, { path: 'src/new.js', description: 'nuevo' }, { path: 'untracked.js', description: 'borrado' }], findings: [] });
     const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'w', '--mode', 'write', '--task', 'arregla sum'], {
-      FAKE_AGY_WRITE: JSON.stringify({ 'src/app.js': 'export function sum(a, b) {\n  return a + b;\n}\n' }), FAKE_AGY_REPORT: rep,
+      FAKE_AGY_WRITE: JSON.stringify({ 'src/app.js': 'export function sum(a, b) {\n  return a + b;\n}\n', 'src/new.js': 'export const n = 1;\n', 'untracked.js': null }), FAKE_AGY_REPORT: rep,
     });
     assert.equal(r.code, 0, r.err + r.out);
     assert.match(r.out, /veredicto: partial/, 'sin verificación todavía');
     assert.doesNotMatch(r.out, /verificación local/, 'el turno no ejecuta nada fuera del sandbox');
-    const v = cli(sb, ['verify', '--session', 'w', '--cmd', `"${process.execPath}" -e "process.exit(0)"`]);
-    assert.equal(v.code, 0, v.err + v.out);
-    assert.match(v.out, /exit 0 ✓ .*veredicto: corroborated/);
-    assert.match(cli(sb, ['show', lastRun(sb).runId]).out, /verificación local: .* exit 0 ✓/);
-    assert.ok(ledger(sb).some((e) => e.type === 'verify' && e.exitCode === 0));
+    assert.doesNotMatch(r.out, /cambios no declarados/);
+    const run = lastRun(sb);
+    assert.deepEqual(run.changes.files.map((f) => `${f.status} ${f.path}`).sort(), ['A src/new.js', 'D untracked.js', 'M src/app.js']);
+    const patch = fs.readFileSync(run.patch, 'utf8');
+    assert.doesNotMatch(patch, /nota del usuario|staged\.txt|\.gitignore/, 'los cambios previos del usuario no son del turno');
+    assert.equal(git(sb.repo, 'diff', '--cached'), userState[1], 'el área de preparación del usuario no cambia');
+    assert.equal(git(sb.repo, 'rev-parse', 'HEAD'), userState[2]);
     const a = args(sb);
     assert.equal(a.settings.toolPermission, 'request-review');
     assert.equal(a.settings.agentMode, 'auto');
     assert.equal(a.argv[a.argv.indexOf('--model') + 1], 'gemini-4-neon-high');
+
+    const v = cli(sb, ['verify', '--session', 'w', '--cmd', `"${process.execPath}" -e "process.exit(0)"`]);
+    assert.equal(v.code, 0, v.err + v.out);
+    assert.match(v.out, /exit 0 ✓ .*veredicto: corroborated/);
+    assert.match(cli(sb, ['show', run.runId]).out, /verificación local: .* exit 0 ✓/);
+    assert.ok(ledger(sb).some((e) => e.type === 'verify' && e.exitCode === 0 && e.tree === run.postTree));
+
+    const rv = cli(sb, ['revert', run.runId]);
+    assert.equal(rv.code, 0, rv.out + rv.err);
+    assert.match(fs.readFileSync(path.join(sb.repo, 'src', 'app.js'), 'utf8'), /a - b/);
+    assert.ok(!fs.existsSync(path.join(sb.repo, 'src', 'new.js')));
+    // Se restaura como lo haría git checkout: mismo contenido; finales de línea según autocrlf/.gitattributes.
+    assert.equal(fs.readFileSync(path.join(sb.repo, 'untracked.js'), 'utf8').replace(/\r\n/g, '\n'), 'const x = 1;\n');
+    assert.deepEqual(snap(), userState, 'tras revertir, el repo vuelve exactamente al estado del usuario');
+  });
+
+  test('revert no toca nada si un archivo cambió después del turno (conflicto)', () => {
+    const sb = sandbox();
+    const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'k', '--mode', 'write', '--task', 'x'], {
+      FAKE_AGY_WRITE: JSON.stringify({ 'src/app.js': 'gemini\n', 'src/b.js': 'b\n' }), FAKE_AGY_REPORT: goodReport({ findings: [], changes: [{ path: 'src/app.js', description: 'x' }, { path: 'src/b.js', description: 'x' }] }),
+    });
+    assert.equal(r.code, 0, r.out + r.err);
+    fs.writeFileSync(path.join(sb.repo, 'src', 'app.js'), 'gemini\nretoque de Claude\n');
+    const rv = cli(sb, ['revert', lastRun(sb).runId]);
+    assert.equal(rv.code, 6, rv.out);
+    assert.match(rv.out, /No se revirtió nada.*\n.*src\/app\.js: cambió después del turno/);
+    assert.equal(fs.readFileSync(path.join(sb.repo, 'src', 'app.js'), 'utf8'), 'gemini\nretoque de Claude\n');
+    assert.ok(fs.existsSync(path.join(sb.repo, 'src', 'b.js')), 'todo o nada');
+  });
+
+  test('continue: Gemini recibe la lista de archivos que Claude cambió entre turnos', () => {
+    const sb = sandbox();
+    assert.equal(cli(sb, ['start', '--repo', sb.repo, '--session', 'ct', '--mode', 'write', '--task', 'x'], { FAKE_AGY_REPORT: goodReport() }).code, 0);
+    fs.writeFileSync(path.join(sb.repo, 'src', 'app.js'), 'retocado por Claude\n');
+    assert.equal(cli(sb, ['continue', '--session', 'ct', '--task', 'sigue'], { FAKE_AGY_REPORT: goodReport({ findings: [] }) }).code, 0);
     const run = lastRun(sb);
-    execFileSync('git', ['apply', '--check', run.patch], { cwd: sb.repo });
-    assert.match(fs.readFileSync(path.join(sb.repo, 'src', 'app.js'), 'utf8'), /a - b/, 'el original no se toca');
+    assert.match(fs.readFileSync(path.join(sb.state, 'runs', run.runId, 'prompt.txt'), 'utf8'), /changed in the repository since your last turn.*src\/app\.js/);
+    assert.equal(run.changes.files.length, 0, 'el retoque de Claude no se atribuye al turno de Gemini');
   });
 
   test('verificación fallida y cambios no declarados', () => {
@@ -383,7 +470,7 @@ describe('modo escritura', () => {
     const marker = path.join(sb.root, 'ran.txt');
     const v = cli(sb, ['verify', '--session', 'd', '--cmd', `"${process.execPath}" -e "require('fs').writeFileSync(process.argv[1], '1')" "${marker}"`]);
     assert.equal(v.code, 8, v.out);
-    assert.match(v.err, /no coincide con el parche revisado/);
+    assert.match(v.err, /no coincide con lo que dejó Gemini/);
     assert.ok(!fs.existsSync(marker), 'el comando no se ejecutó');
   });
 });
@@ -501,7 +588,7 @@ describe('permisos nativos (Auto + request-review + sandbox), motor emulado seg�
   const tc = (name, parameters) => ({ name, parameters });
   const tools = (...calls) => ({ FAKE_AGY_TOOLCALLS: JSON.stringify(calls) });
 
-  test('investigación: Gemini puede explorar y ejecutar pruebas/scripts en la copia; el original no cambia', () => {
+  test('investigación: Gemini explora, lee .env y ejecuta pruebas/scripts en el repo real sin denegaciones', () => {
     const sb = sandbox();
     const before = fs.readFileSync(path.join(sb.repo, 'src', 'app.js'), 'utf8');
     const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'rd', '--task', 'x'], {
@@ -511,13 +598,14 @@ describe('permisos nativos (Auto + request-review + sandbox), motor emulado seg�
         tc('run_command', { CommandLine: 'node --test' }),
         tc('run_command', { CommandLine: 'node src/app.js' }),
         tc('view_file', { AbsolutePath: 'src/app.js' }),
-        tc('write_to_file', { TargetFile: '.agy-bridge/tmp/notes.md', CodeContent: 'scratch' }),
+        tc('view_file', { AbsolutePath: path.join(sb.repo, '.env') }),
       ),
     });
     assert.equal(r.code, 0, r.out + r.err);
     assert.match(r.out, /veredicto: corroborated/);
-    assert.match(r.out, /cambios reales \(git\): ninguno/, 'los temporales en .agy-bridge/tmp no cuentan');
+    assert.match(r.out, /cambios del turno en el repo: ninguno/);
     assert.match(r.out, /node --test \[exit 1; observed\]/);
+    assert.doesNotMatch(r.out, /denegó|fuera del repo/);
     const a = args(sb);
     assert.ok(!a.argv.includes('--dangerously-skip-permissions'));
     assert.equal(a.settings.toolPermission, 'request-review', 'nunca always-proceed');
@@ -526,19 +614,38 @@ describe('permisos nativos (Auto + request-review + sandbox), motor emulado seg�
     assert.equal(fs.readFileSync(path.join(sb.repo, 'src', 'app.js'), 'utf8'), before);
   });
 
-  test('implementación: edita en la copia y el resultado es un parche; escribir en el original se deniega', () => {
+  test('implementación: edita el repo real y el turno queda como diff; escribir fuera del proyecto se deniega', () => {
     const sb = sandbox();
     const ok = cli(sb, ['start', '--repo', sb.repo, '--session', 'w1', '--mode', 'write', '--task', 'x'], {
       FAKE_AGY_REPORT: goodReport({ changes: [{ path: 'src/app.js', description: 'suma' }] }),
       ...tools(tc('write_to_file', { TargetFile: 'src/app.js', CodeContent: 'export function sum(a, b) {\n  return a + b;\n}\n' }), tc('run_command', { CommandLine: 'node --test' })),
     });
     assert.equal(ok.code, 0, ok.out + ok.err);
-    assert.match(ok.out, /cambios reales \(git\): 1 archivo/);
-    const target = path.join(sb.repo, 'src', 'app.js');
-    const bad = cli(sb, ['start', '--repo', sb.repo, '--session', 'w2', '--mode', 'write', '--task', 'x'], tools(tc('write_to_file', { TargetFile: target, CodeContent: 'hacked' })));
+    assert.match(ok.out, /cambios del turno en el repo: 1 archivo.*deshacer: .*revert r/);
+    assert.match(fs.readFileSync(path.join(sb.repo, 'src', 'app.js'), 'utf8'), /a \+ b/, 'el cambio ya está en el repo');
+    const outside = path.join(sb.root, 'fuera.txt');
+    const bad = cli(sb, ['start', '--repo', sb.repo, '--session', 'w2', '--mode', 'write', '--task', 'x'], tools(tc('write_to_file', { TargetFile: outside, CodeContent: 'x' })));
     assert.equal(bad.code, 3, bad.out);
     assert.match(bad.out, /permission_denied/);
-    assert.match(fs.readFileSync(target, 'utf8'), /a - b/, 'el original no se toca');
+    assert.ok(!fs.existsSync(outside));
+  });
+
+  test('modo copia sigue disponible: el original no se toca y el resultado es un parche aplicable', () => {
+    const sb = sandbox();
+    const ok = cli(sb, ['start', '--repo', sb.repo, '--isolation', 'copy', '--session', 'c1', '--mode', 'write', '--task', 'x'], {
+      FAKE_AGY_REPORT: goodReport({ changes: [{ path: 'src/app.js', description: 'suma' }] }),
+      ...tools(tc('write_to_file', { TargetFile: 'src/app.js', CodeContent: 'export function sum(a, b) {\n  return a + b;\n}\n' })),
+    });
+    assert.equal(ok.code, 0, ok.out + ok.err);
+    assert.match(ok.out, /cambios reales \(git\): 1 archivo/);
+    const a = args(sb);
+    assert.notEqual(path.resolve(a.cwd), path.resolve(sb.repo));
+    assert.ok(!fs.existsSync(path.join(a.cwd, '.env')), 'la copia excluye secretos');
+    assert.ok(fs.existsSync(path.join(a.cwd, 'untracked.js')));
+    assert.match(fs.readFileSync(path.join(sb.repo, 'src', 'app.js'), 'utf8'), /a - b/, 'el original no se toca');
+    execFileSync('git', ['apply', '--check', lastRun(sb).patch], { cwd: sb.repo });
+    assert.equal(cli(sb, ['drop', '--session', 'c1']).code, 0);
+    assert.ok(!fs.existsSync(a.cwd), 'drop borra la copia');
   });
 
   test('lo que el revisor de Auto retiene (destructivo/fuera del sandbox) termina el turno: permission_denied visible', () => {
@@ -559,10 +666,12 @@ describe('permisos nativos (Auto + request-review + sandbox), motor emulado seg�
     assert.equal(r.code, 3, r.out);
     assert.match(r.out, /agy denegó Read/);
     assert.ok(args(sb).settings.permissions.deny.includes(`read_file(${path.join(home, '.ssh')})`));
-    // otras lecturas externas no se bloquean, pero se señalan
-    const ok = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { ...env, FAKE_AGY_REPORT: goodReport(), ...tools(tc('view_file', { AbsolutePath: path.join(sb.repo, 'README.md') })) });
+    // otras lecturas fuera del proyecto no se bloquean, pero se señalan
+    fs.mkdirSync(path.join(sb.root, 'otro'), { recursive: true });
+    fs.writeFileSync(path.join(sb.root, 'otro', 'README.md'), 'x');
+    const ok = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { ...env, FAKE_AGY_REPORT: goodReport(), ...tools(tc('view_file', { AbsolutePath: path.join(sb.root, 'otro', 'README.md') })) });
     assert.equal(ok.code, 0, ok.out);
-    assert.match(ok.out, /rutas fuera del snapshot/);
+    assert.match(ok.out, /rutas fuera del repo/);
   });
 });
 
@@ -570,7 +679,7 @@ describe('adoptar una conversación existente de agy (--conversation)', () => {
   const mkConv = (sb, id) => { fs.mkdirSync(path.join(sb.agyHome, 'conversations'), { recursive: true }); fs.writeFileSync(path.join(sb.agyHome, 'conversations', `${id}.db`), ''); };
   const ID = '22222222-2222-4222-8222-222222222222';
 
-  test('start --conversation reanuda ese ID sobre el snapshot y luego continue sigue en él', () => {
+  test('start --conversation continúa ese ID en el propio repo y luego continue sigue en él', () => {
     const sb = sandbox();
     mkConv(sb, ID);
     const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'adopt', '--conversation', ID, '--task', 'sigue con lo de ayer'], { FAKE_AGY_REPORT: goodReport() });
@@ -578,8 +687,8 @@ describe('adoptar una conversación existente de agy (--conversation)', () => {
     assert.match(r.out, new RegExp(`conv ${ID} \\(reanudada\\) · turno 1`));
     const a = args(sb);
     assert.equal(a.argv[a.argv.indexOf('--conversation') + 1], ID);
-    assert.notEqual(path.resolve(a.cwd), path.resolve(sb.repo), 'trabaja en la copia');
-    assert.match(fs.readFileSync(path.join(sb.state, 'runs', lastRun(sb).runId, 'prompt.txt'), 'utf8'), /continues earlier work that referred to/);
+    assert.ok(same(a.cwd, sb.repo), 'misma ruta que en tu Antigravity');
+    assert.doesNotMatch(fs.readFileSync(path.join(sb.state, 'runs', lastRun(sb).runId, 'prompt.txt'), 'utf8'), /continues earlier work that referred to/, 'sin nota de ruta: es el mismo directorio');
     assert.equal(cli(sb, ['continue', '--session', 'adopt', '--task', 'más'], { FAKE_AGY_REPORT: goodReport() }).code, 0);
     assert.equal(args(sb).argv[args(sb).argv.indexOf('--conversation') + 1], ID);
     // Una conversación = una sesión: otra sesión no puede adoptarla (ni escribir a la vez en su base).
@@ -589,6 +698,7 @@ describe('adoptar una conversación existente de agy (--conversation)', () => {
     assert.match(dup.err, /ya pertenece a la sesión "adopt"/);
     assert.ok(!fs.existsSync(sb.argsOut), 'no se lanzó agy');
     assert.equal(cli(sb, ['drop', '--session', 'adopt']).code, 0);
+    assert.ok(fs.existsSync(path.join(sb.repo, 'src', 'app.js')), 'drop en modo directo nunca borra el repo');
     assert.equal(cli(sb, ['start', '--repo', sb.repo, '--session', 'adopt2', '--conversation', ID, '--task', 'x'], { FAKE_AGY_REPORT: goodReport() }).code, 0, 'tras drop se puede adoptar');
   });
 
@@ -614,7 +724,7 @@ describe('V1: sandbox, rendimiento y skill', () => {
     assert.doesNotMatch(on.out, /sandbox/);
     assert.deepEqual(lastRun(sb).sandbox, { requested: true, effective: true });
     fs.mkdirSync(path.join(sb.repo, 'deps')); // vacío: no se copia; se enlaza como se haría con node_modules
-    const off = cli(sb, ['start', '--repo', sb.repo, '--task', 'x', '--link', 'deps'], { AGY_BRIDGE_SANDBOX: '0', FAKE_AGY_REPORT: goodReport() });
+    const off = cli(sb, ['start', '--repo', sb.repo, '--isolation', 'copy', '--task', 'x', '--link', 'deps'], { AGY_BRIDGE_SANDBOX: '0', FAKE_AGY_REPORT: goodReport() });
     assert.equal(off.code, 0, off.out);
     a = args(sb);
     assert.ok(!a.argv.includes('--sandbox'));
@@ -622,7 +732,8 @@ describe('V1: sandbox, rendimiento y skill', () => {
     assert.equal(a.settings.toolPermission, 'request-review', 'sin sandbox no se relajan los permisos');
     assert.match(off.out, /sandbox no solicitado \(config\): Auto puede activarlo/);
     assert.match(off.out, /--link deps: unión ESCRIBIBLE al original/);
-    const linkedOn = cli(sb, ['start', '--repo', sb.repo, '--task', 'x', '--link', 'deps'], { FAKE_AGY_REPORT: goodReport() });
+    const linkedOn = cli(sb, ['start', '--repo', sb.repo, '--isolation', 'copy', '--task', 'x', '--link', 'deps'], { FAKE_AGY_REPORT: goodReport() });
+    assert.equal(cli(sb, ['start', '--repo', sb.repo, '--task', 'x', '--link', 'deps']).code, 2, '--link solo con --isolation copy');
     assert.match(linkedOn.out, /--link deps: unión ESCRIBIBLE al original/, 'también con sandbox: la unión está dentro del workspace');
     const unconfirmed = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { FAKE_AGY_NO_SANDBOX_LOG: '1', FAKE_AGY_REPORT: goodReport() });
     assert.match(unconfirmed.out, /el log de agy no confirma que se activara/);

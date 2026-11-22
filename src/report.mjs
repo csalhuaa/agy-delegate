@@ -4,22 +4,31 @@
 // observadas en el stream de agy, comando de verificación ejecutado aquí).
 import fs from 'node:fs';
 import path from 'node:path';
+import { redact } from './agy.mjs';
 
-export function buildPrompt({ mode, task, turn, omittedCount, refreshedFiles, adoptedFrom, verifyFeedback }) {
+export function buildPrompt({ mode, task, turn, isolation = 'direct', omittedCount, refreshedFiles, adoptedFrom, verifyFeedback }) {
+  const direct = isolation === 'direct';
   const lines = [
-    'You are a delegated engineering agent working for another agent (Claude), which will review your report.',
-    'WORKSPACE: your current directory is a disposable snapshot copy of the user repository. You may read, search and run commands here (tests, scripts, builds). Put scratch files in .agy-bridge/tmp/.',
+    'You are an engineering agent collaborating with another agent (Claude), which delegated this task to you and will review your report.',
+    direct
+      ? 'WORKSPACE: your current directory is the real project repository, with its dependencies, local configuration and environment. Work as you normally would: read, search, edit, use the installed dependencies and run tests, scripts and builds. The reviewer is not editing files while you work.'
+      : 'WORKSPACE: your current directory is a disposable snapshot copy of the user repository. You may read, search and run commands here (tests, scripts, builds). Put scratch files in .agy-bridge/tmp/.',
     mode === 'read'
-      ? 'MODE: INVESTIGATE. Do not modify the repository files (scratch files in .agy-bridge/tmp/ are fine). Running tests or scripts to confirm hypotheses is encouraged.'
-      : 'MODE: IMPLEMENT. Edit files inside the workspace and run the relevant tests yourself. Your changes are captured with git and reviewed before reaching the real repository.',
-    'Stay inside the workspace: do not read or write paths outside it. Actions that need user approval are auto-denied and END your turn with no output, so avoid destructive or out-of-workspace actions and do not ask questions: decide, and record doubts in "uncertainties".',
+      ? `MODE: INVESTIGATE. Do not modify project files${direct ? '' : ' (scratch files in .agy-bridge/tmp/ are fine)'}. Running tests or scripts to confirm hypotheses is encouraged.`
+      : `MODE: IMPLEMENT. Edit the files you need and run the relevant tests yourself. ${direct ? 'Leave your changes in the working tree: the reviewer sees each turn as a diff.' : 'Your changes are captured with git and reviewed before reaching the real repository.'}`,
+    direct
+      ? 'GIT: do not commit, stage, stash, reset, checkout or switch branches, and do not delete files you did not create for this task: the user may have uncommitted work in progress.'
+      : 'Stay inside the workspace: do not read or write paths outside it.',
+    'Actions that need user approval are auto-denied and END your turn with no output, so avoid destructive actions and paths outside the project, and do not ask questions: decide, and record doubts in "uncertainties".',
+    'If the same tool, command or test blocker happens twice, stop working around it: report it in "uncertainties" with the exact error and finish, so the reviewer can take over.',
+    'Never copy secret values (from .env, credentials or config files) into your report or summaries; refer to them by name.',
   ];
   if (adoptedFrom) lines.push(`This conversation continues earlier work that referred to ${adoptedFrom}. That location is not available now: the same repository is in your current directory; use relative paths.`);
   if (omittedCount) lines.push(`${omittedCount} files were omitted from the snapshot (sensitive or too large); list in .agy-bridge/omitted.txt. Do not try to locate them elsewhere.`);
   if (turn > 1) lines.push(`This is follow-up turn ${turn} of the same investigation. Reuse what you already learned; do not redo work.`);
   // La verificación pesada la ejecuta el puente fuera del agente (a velocidad nativa); su resultado vuelve aquí.
   if (verifyFeedback) lines.push(`After your previous turn the reviewer ran \`${verifyFeedback.command}\`: exit ${verifyFeedback.exitCode}. Output tail:\n${verifyFeedback.tail}`);
-  if (refreshedFiles?.length) lines.push(`The workspace was refreshed from the real repository. Files changed since your last turn: ${refreshedFiles.slice(0, 50).join(', ')}${refreshedFiles.length > 50 ? ' …' : ''}`);
+  if (refreshedFiles?.length) lines.push(`${direct ? 'Files changed in the repository since your last turn (by the reviewer or the user; re-read them before relying on what you saw)' : 'The workspace was refreshed from the real repository. Files changed since your last turn'}: ${refreshedFiles.slice(0, 50).join(', ')}${refreshedFiles.length > 50 ? ' …' : ''}`);
   lines.push(
     'RULES:',
     '- Every finding needs evidence: path relative to the workspace root, line number, and a quote copied VERBATIM from that file (1-3 lines, max 200 chars). Findings without verifiable evidence are discarded.',
@@ -142,13 +151,15 @@ export function verifyReport({ report, ws, mode, actualChanges, toolCalls, verif
   const tests = report.tests.map((t) => {
     if (t.result === 'not_run') return { command: t.command, claimedResult: t.result, observedExit: null, check: 'n/a' };
     const m = matchCmd(t.command, (exit) => (t.result === 'passed' ? exit === 0 : t.result === 'failed' ? exit !== 0 : true));
-    return { command: t.command, claimedResult: t.result, observedExit: m.observedExit, check: m.check };
+    // Un resultado de prueba solo cuenta como confirmado si se conoce su exit code real.
+    const check = m.check === 'observed' && m.observedExit == null && ['passed', 'failed'].includes(t.result) ? 'no_exit' : m.check;
+    return { command: t.command, claimedResult: t.result, observedExit: m.observedExit, check };
   });
 
   const corroborated = findings.filter((f) => f.status === 'corroborated').length;
   const problems = [];
   if (findings.length && corroborated < findings.length) problems.push(`${findings.length - corroborated} hallazgo(s) sin evidencia verificable`);
-  if (changes.readOnlyViolation) problems.push('el agente modificó archivos en modo lectura (solo en el snapshot)');
+  if (changes.readOnlyViolation) problems.push('el agente modificó archivos en modo lectura');
   if (changes.claimedNotMade.length) problems.push(`cambios declarados pero inexistentes: ${changes.claimedNotMade.join(', ')}`);
   if (changes.madeNotClaimed.length && mode === 'write') problems.push(`cambios no declarados: ${changes.madeNotClaimed.join(', ')}`);
   const badCmds = [...commands, ...tests].filter((c) => !OK_CMD.has(c.check));
@@ -167,7 +178,7 @@ export function verifyReport({ report, ws, mode, actualChanges, toolCalls, verif
   else if (problems.length || report.status !== 'completed') verdict = 'partial';
   else if (mode === 'write' && !verifyCmd) verdict = 'partial';
   else verdict = 'corroborated';
-  if (mode === 'write' && !verifyCmd) problems.push('cambios aún sin verificar: revisa el parche y ejecuta agy-bridge verify');
+  if (mode === 'write' && !verifyCmd) problems.push('cambios aún sin verificar: revisa el diff y ejecuta las pruebas (agy-bridge verify las devuelve a Gemini)');
 
   return { verdict, problems, findings, changes, commands, tests, counts: { findings: findings.length, corroborated } };
 }
@@ -180,7 +191,7 @@ export function renderCompact(run) {
   const v = run.verification;
   L.push(`agy-bridge ${run.runId} · sesión ${run.session} · conv ${run.conversationId ?? '?'}${run.newConversation ? ' (nueva)' : ' (reanudada)'} · turno ${run.turn}`);
   const u = run.agyReported?.usage;
-  L.push(`estado: ${run.status}${v ? ` · veredicto: ${v.verdict} (${v.counts.corroborated}/${v.counts.findings} hallazgos corroborados)` : ''} · modelo: ${run.model.verified ? `${[...new Set(run.model.labels)].join(', ')} ✓` : `NO VERIFICADO (pedido ${run.model.requested})`} · ${Math.round(run.wallMs / 1000)}s${u?.total_tokens != null ? ` · ${u.total_tokens} tokens agy` : ''}`);
+  L.push(`estado: ${run.status}${v ? ` · veredicto: ${v.verdict} (${v.counts.corroborated}/${v.counts.findings} hallazgos corroborados)` : ''} · modelo: ${run.model.verified ? `${[...new Set(run.model.labels)].join(', ')} ✓${run.model.familyMatch === false || run.model.variantMatch === false ? ` ⚠ pedido ${run.model.requested}` : ''}` : `NO VERIFICADO (pedido ${run.model.requested})`} · ${Math.round(run.wallMs / 1000)}s${u?.total_tokens != null ? ` · ${u.total_tokens} tokens agy` : ''}`);
   if (run.model.reason) L.push(`selección: ${clip(run.model.reason, 160)}`);
   const q = run.quota;
   if (q?.state) L.push(`cuota ${run.model.group}: antes ${q.state.summary}${q.delta ? ` · consumo aprox. ${Object.entries(q.delta).map(([w, d]) => `${w} ${(d * 100).toFixed(2)} pp`).join(', ')}` : ''}`);
@@ -190,7 +201,7 @@ export function renderCompact(run) {
   if (failedTools.length) L.push(`herramientas denegadas/fallidas: ${failedTools.map((c) => `${c.name}${c.error ? ` (${clip(c.error, 80)})` : ''}`).slice(0, 3).join('; ')}`);
   if (run.warnings?.length) L.push(`avisos: ${run.warnings.join(' | ')}`);
   if (run.snapshotOmitted) L.push(`snapshot: ${run.snapshotOmitted} archivo(s) omitidos (secretos o >1 MB; ver .agy-bridge/omitted.txt)`);
-  if (!run.report) { L.push(`detalles: ${run.detailsCmd}`); return L.join('\n'); }
+  if (!run.report) { L.push(`detalles: ${run.detailsCmd}`); return redact(L.join('\n')); }
   L.push(`resumen (agente, estado declarado: ${run.report.status}): ${clip(run.report.summary, 600)}`);
   if (v.findings.length) {
     L.push('hallazgos:');
@@ -201,8 +212,9 @@ export function renderCompact(run) {
     if (v.findings.length > 8) L.push(` … ${v.findings.length - 8} más`);
   }
   const ch = v.changes;
-  if (ch.actual.length) L.push(`cambios reales (git): ${ch.actual.length} archivo(s) ${ch.stat ? `[${ch.stat}]` : ''} → parche: ${run.patch ?? '-'}`);
-  else L.push('cambios reales (git): ninguno');
+  if (ch.actual.length && run.isolation === 'direct') L.push(`cambios del turno en el repo: ${ch.actual.length} archivo(s) ${ch.stat ? `[${ch.stat}]` : ''} → diff: ${run.patch ?? '-'}${run.revertHint ? ` · deshacer: ${run.revertHint}` : ''}`);
+  else if (ch.actual.length) L.push(`cambios reales (git): ${ch.actual.length} archivo(s) ${ch.stat ? `[${ch.stat}]` : ''} → parche: ${run.patch ?? '-'}`);
+  else L.push(`cambios ${run.isolation === 'direct' ? 'del turno en el repo' : 'reales (git)'}: ninguno`);
   const cmdObs = [...v.commands, ...v.tests];
   if (cmdObs.length) L.push(`comandos/pruebas declarados: ${cmdObs.map((c) => `${clip(c.command, 50)} [${c.claimedResult ?? `exit ${c.claimedExit}`}; ${c.check}${c.check === 'exit_mismatch' && c.observedExit != null ? ` (exit ${c.observedExit})` : ''}]`).join('; ')}`);
   L.push(`herramientas observadas en agy: ${run.toolCallCount}`);
@@ -212,5 +224,5 @@ export function renderCompact(run) {
   if (unc.length) L.push(`incertidumbres (agente): ${unc.slice(0, 4).map((x) => clip(x, 140)).join(' | ')}${unc.length > 4 ? ` | … ${unc.length - 4} más` : ''}`);
   if (run.report.next_steps.length) L.push(`siguientes pasos sugeridos: ${run.report.next_steps.length} (show --section next)`);
   L.push(`detalles: ${run.detailsCmd}`);
-  return L.join('\n');
+  return redact(L.join('\n'));
 }

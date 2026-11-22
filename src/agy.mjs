@@ -62,7 +62,14 @@ export function runAgy({ cmd, args, cwd, env, timeoutMs, logFile, streamFile, gu
 
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
-    child.stdout.on('data', (c) => { out.write(c); if (stdout.length < MAX_CAPTURE) stdout += c; });
+    // stream.jsonl se guarda por líneas completas y con credenciales ocultas.
+    let pendingLine = '';
+    child.stdout.on('data', (c) => {
+      pendingLine += c;
+      const nl = pendingLine.lastIndexOf('\n');
+      if (nl >= 0) { out.write(redact(pendingLine.slice(0, nl + 1))); pendingLine = pendingLine.slice(nl + 1); }
+      if (stdout.length < MAX_CAPTURE) stdout += c;
+    });
     child.stderr.on('data', (c) => { if (stderr.length < MAX_CAPTURE) stderr += c; });
 
     const finish = (extra) => {
@@ -70,6 +77,7 @@ export function runAgy({ cmd, args, cwd, env, timeoutMs, logFile, streamFile, gu
       settled = true;
       clearTimeout(watchdog);
       clearInterval(poll);
+      if (pendingLine) { out.write(redact(pendingLine)); pendingLine = ''; }
       out.end();
       // Último chequeo del log una vez terminado el proceso.
       if (!abortReason && guard && logFile) {
@@ -118,6 +126,16 @@ export const isGeminiLabel = (label) => /^Gemini\b/i.test(label);
 
 const EXIT_CODE_RE = /Command exited with code (-?\d+)\./;
 
+// Gemini puede leer .env y configuración local (trabaja en el entorno real), pero los valores de
+// credenciales no deben acabar en resúmenes, run.json ni el ledger. Se ocultan los de claves con nombre
+// sensible (KEY=valor, "key": "valor") y los tokens con formato reconocible.
+const SECRET_KV_RE = /\b([A-Za-z0-9_.-]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIALS?|AUTHORIZATION)[A-Za-z0-9_.-]*)(["']?\s*[:=]\s*["']?)([^\s"',;]{4,})/gi;
+const SECRET_TOKEN_RE = /\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9_]{8,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bAIza[0-9A-Za-z_-]{30,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g;
+export function redact(text) {
+  if (typeof text !== 'string') return text;
+  return text.replace(SECRET_KV_RE, (_, k, sep) => `${k}${sep}[oculto]`).replace(SECRET_TOKEN_RE, '[oculto]');
+}
+
 // Lee la salida stream-json: eventos NDJSON y un evento final de resultado.
 export function parseStream(text) {
   const events = [];
@@ -147,9 +165,9 @@ export function parseStream(text) {
       const rawOutput = ti.output ?? ti.result;
       const parsedExit = name === 'run_command' && typeof rawOutput === 'string' ? rawOutput.match(EXIT_CODE_RE) : null;
       calls.set(key, {
-        name, params, output: rawOutput != null ? excerpt(rawOutput, 600) : (prev?.output ?? null),
+        name, params, output: rawOutput != null ? excerpt(redact(typeof rawOutput === 'string' ? rawOutput : JSON.stringify(rawOutput)), 600) : (prev?.output ?? null),
         exitCode: parsedExit ? Number(parsedExit[1]) : (prev?.exitCode ?? null),
-        status: o.state ?? ti.status ?? o.status ?? prev?.status ?? null, error: ti.error?.message ? excerpt(ti.error.message, 300) : (prev?.error ?? null),
+        status: o.state ?? ti.status ?? o.status ?? prev?.status ?? null, error: ti.error?.message ? excerpt(redact(ti.error.message), 300) : (prev?.error ?? null),
       });
     }
     for (const v of Array.isArray(o) ? o : Object.values(o)) visit(v);

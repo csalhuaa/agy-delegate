@@ -4,10 +4,23 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseAgyLog, parseStream } from '../src/agy.mjs';
+import { execFileSync } from 'node:child_process';
+import { parseAgyLog, parseStream, redact } from '../src/agy.mjs';
 import { extractReport, verifyReport, renderCompact } from '../src/report.mjs';
 import { denyReason, fingerprint, diffFingerprints, git } from '../src/snapshot.mjs';
 import { sanitizedEnv } from '../src/config.mjs';
+import { treeSnapshot, treeDiffEntries, gitState, revertTurn, repoRoot } from '../src/tree.mjs';
+import { quotaCheck } from '../src/models.mjs';
+import { median } from '../src/store.mjs';
+
+// Repo git temporal con identidad local (no depende de la configuración global del usuario).
+function tmpRepo() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agyb-tree-'));
+  const g = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  g('init', '-q');
+  const w = (p, s) => { fs.mkdirSync(path.dirname(path.join(dir, p)), { recursive: true }); fs.writeFileSync(path.join(dir, p), s); };
+  return { dir, g, w, state: () => [g('status', '--porcelain'), fs.readFileSync(path.join(dir, '.git', 'index')).toString('base64')] };
+}
 
 // Líneas copiadas de un log real de agy 1.5.14 (ejecución -p reanudando una conversación).
 const REAL_LOG = String.raw`I1121 21:37:36.351725       1 server.go:315] Creating CLI server backend: product=antigravity workspaceDirs=[C:\Users\LENOVO\AppData\Local\Temp\agy-claude-smoke] appDataDir=C:\Users\LENOVO\.gemini\antigravity-cli languageServer=true codeAssist=true
@@ -270,4 +283,93 @@ test('verifyReport distingue observed, exit_mismatch, started_only, failed_in_ag
   assert.equal(vUnknown.tests[0].check, 'n/a');
   assert.deepEqual(vUnknown.problems, []);
   assert.equal(vUnknown.verdict, 'corroborated');
+});
+
+test('árboles con índice temporal: repo sin commits, HEAD separado, merge en conflicto y nombres con espacios', () => {
+  const r = tmpRepo();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agyb-idx-'));
+  try {
+    // Repo sin commits: funciona y no crea índice ni HEAD.
+    r.w('a.txt', 'a\n');
+    const t0 = treeSnapshot(r.dir, tmp);
+    assert.match(t0, /^[0-9a-f]{40}$/);
+    assert.ok(!fs.existsSync(path.join(r.dir, '.git', 'index')), 'no se crea el índice del usuario');
+    assert.equal(gitState(r.dir).head, null);
+    r.g('add', '-A'); r.g('commit', '-qm', 'base');
+    // Merge con conflicto en curso: el índice real (con etapas sin resolver) y MERGE_HEAD no cambian.
+    r.g('checkout', '-qb', 'otra'); r.w('a.txt', 'otra\n'); r.g('commit', '-qam', 'otra');
+    r.g('checkout', '-q', '-'); r.w('a.txt', 'main\n'); r.g('commit', '-qam', 'main');
+    try { r.g('merge', 'otra'); } catch { /* conflicto esperado */ }
+    assert.ok(fs.existsSync(path.join(r.dir, '.git', 'MERGE_HEAD')));
+    const before = r.state();
+    const t1 = treeSnapshot(r.dir, tmp);
+    r.w('dir con espacios/ñandú.txt', 'nuevo\n');
+    const t2 = treeSnapshot(r.dir, tmp);
+    assert.deepEqual(r.state().map((x, i) => (i === 0 ? x.replace(/\?\? .*\n/g, '') : x)), before.map((x, i) => (i === 0 ? x.replace(/\?\? .*\n/g, '') : x)), 'índice real intacto (salvo el archivo nuevo sin seguimiento)');
+    assert.ok(fs.existsSync(path.join(r.dir, '.git', 'MERGE_HEAD')), 'el merge sigue en curso');
+    assert.deepEqual(treeDiffEntries(r.dir, t1, t2).map((e) => `${e.status} ${e.path}`), ['A dir con espacios/ñandú.txt']);
+    // HEAD separado
+    r.g('merge', '--abort'); r.g('checkout', '-q', '--detach');
+    const st = gitState(r.dir);
+    assert.equal(st.ref, null);
+    assert.match(st.head, /^[0-9a-f]{40}$/);
+    assert.equal(repoRoot(path.join(r.dir, 'dir con espacios')).toLowerCase(), fs.realpathSync.native(r.dir).toLowerCase().replace(/\\/g, '/').replace(/\//g, path.sep));
+  } finally {
+    fs.rmSync(r.dir, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('revertTurn: todo o nada; restaura modificados y borrados y quita los creados', () => {
+  const r = tmpRepo();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agyb-idx-'));
+  try {
+    r.w('m.txt', 'original\n'); r.w('d.txt', 'borrar\n'); r.g('add', '-A'); r.g('commit', '-qm', 'base');
+    r.w('m.txt', 'cambio previo del usuario\n'); // sin commit
+    const pre = treeSnapshot(r.dir, tmp);
+    r.w('m.txt', 'cambio de Gemini\n'); fs.rmSync(path.join(r.dir, 'd.txt')); r.w('n.txt', 'nuevo\n');
+    const post = treeSnapshot(r.dir, tmp);
+    // Conflicto: alguien tocó n.txt después del turno → no se toca nada.
+    r.w('n.txt', 'nuevo retocado\n');
+    const c = revertTurn(r.dir, pre, post);
+    assert.equal(c.ok, false);
+    assert.deepEqual(c.conflicts, ['n.txt: cambió después del turno']);
+    assert.equal(fs.readFileSync(path.join(r.dir, 'm.txt'), 'utf8'), 'cambio de Gemini\n');
+    r.w('n.txt', 'nuevo\n');
+    const ok = revertTurn(r.dir, pre, post);
+    assert.equal(ok.ok, true, JSON.stringify(ok));
+    assert.equal(fs.readFileSync(path.join(r.dir, 'm.txt'), 'utf8').replace(/\r\n/g, '\n'), 'cambio previo del usuario\n', 'vuelve al estado del usuario, no al commit');
+    assert.ok(fs.existsSync(path.join(r.dir, 'd.txt')));
+    assert.ok(!fs.existsSync(path.join(r.dir, 'n.txt')));
+    assert.equal(treeSnapshot(r.dir, tmp), pre);
+  } finally {
+    fs.rmSync(r.dir, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('auditoría: cuota sin datos del grupo falla cerrado; mediana con número par; pruebas sin exit confirmado', () => {
+  const policy = JSON.parse(fs.readFileSync(new URL('../config/models.json', import.meta.url), 'utf8'));
+  const q = quotaCheck(policy, 'gemini', { ok: true, groups: { 'Gemini 4 Argon': { weekly: { remaining: 1, reset: '2030-01-01T00:00:00Z' } } } });
+  assert.equal(q.ok, false);
+  assert.equal(q.unknown, true);
+  assert.equal(quotaCheck(policy, 'gemini', { ok: true, groups: { 'Gemini Models': {} } }).ok, false, 'grupo sin ventanas tampoco cuenta');
+  assert.equal(median([4, 1, 3, 2]), 2.5);
+  assert.equal(median([3, 1, 2]), 2);
+  assert.equal(median([]), undefined);
+  const rep = { status: 'completed', findings: [], changes: [], commands_run: [], tests: [{ command: 'npm test', result: 'passed' }] };
+  const call = (extra) => [{ name: 'run_command', params: { CommandLine: 'npm test' }, status: 'DONE', ...extra }];
+  const noExit = verifyReport({ report: rep, ws: os.tmpdir(), mode: 'read', actualChanges: { files: [] }, toolCalls: call({ exitCode: null }) });
+  assert.equal(noExit.tests[0].check, 'no_exit');
+  assert.match(noExit.problems.join(' '), /1 no_exit/);
+  const confirmed = verifyReport({ report: rep, ws: os.tmpdir(), mode: 'read', actualChanges: { files: [] }, toolCalls: call({ exitCode: 0 }) });
+  assert.equal(confirmed.tests[0].check, 'observed');
+});
+
+test('redact oculta valores de credenciales sin tocar el resto', () => {
+  const s = 'PAYMENT_API_KEY=sk_test_FAKE_should_never_reach_agent\nDB_PASSWORD: "hunter22"\nPORT=3000\n"apiKey": "abcd1234efgh"\ntoken ghp_abcdefghijklmnopqrstuvwxyz0123456789';
+  const out = redact(s);
+  assert.doesNotMatch(out, /sk_test_FAKE|hunter22|abcd1234efgh|ghp_abcdef/);
+  assert.match(out, /PAYMENT_API_KEY=\[oculto\]/);
+  assert.match(out, /PORT=3000/);
 });

@@ -35,7 +35,7 @@ export function loadSession(cfg, name) {
 export function saveSession(cfg, s) { writeJsonAtomic(sessionFile(cfg, s.name), s); }
 
 // Bloqueo exclusivo por sesión: impide dos turnos simultáneos sobre la misma conversación.
-export function acquireLock(cfg, name) {
+export function acquireLock(cfg, name, what = `La sesión "${name}"`) {
   fs.mkdirSync(cfg.sessionsDir, { recursive: true });
   const lockPath = path.join(cfg.sessionsDir, `${checkName(name)}.lock`);
   const warnings = [];
@@ -55,7 +55,7 @@ export function acquireLock(cfg, name) {
       let held = {};
       try { held = readJson(lockPath); } catch { /* bloqueo corrupto */ }
       if (held.pid && isAlive(held.pid)) {
-        throw new BridgeError('session_busy', `La sesión "${name}" está en uso por el proceso ${held.pid} (desde ${held.startedAt}). Espera o usa: cancel --session ${name}`, EXIT.conflict);
+        throw new BridgeError('session_busy', `${what} está en uso por el proceso ${held.pid} (desde ${held.startedAt}). Espera a que termine o cancélala con: cancel --session <sesión>`, EXIT.conflict);
       }
       if (held.agyPid && isAlive(held.agyPid)) warnings.push(`bloqueo huérfano: agy pid ${held.agyPid} sigue vivo; usa "cancel --session ${name}" si no es esperado`);
       else warnings.push('se eliminó un bloqueo huérfano de una ejecución anterior interrumpida');
@@ -79,6 +79,14 @@ export function newRunId() {
 export function appendLedger(cfg, entry) {
   fs.mkdirSync(path.dirname(cfg.ledgerPath), { recursive: true });
   fs.appendFileSync(cfg.ledgerPath, `${JSON.stringify({ ts: new Date().toISOString(), ...entry })}\n`);
+}
+
+/** Mediana correcta también con un número par de observaciones (media de las dos centrales). */
+export function median(values) {
+  const v = values.filter((x) => typeof x === 'number' && Number.isFinite(x)).sort((a, b) => a - b);
+  if (!v.length) return undefined;
+  const m = Math.floor(v.length / 2);
+  return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2;
 }
 
 export function readLedger(cfg) {

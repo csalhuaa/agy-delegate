@@ -1,12 +1,12 @@
-# claude-agy-bridge (V0)
+# claude-agy-bridge (V1.1)
 
-Delegación verificable de **Claude Code → Antigravity CLI (`agy`)** para ahorrar cuota de Claude.
+Colaboración **Claude Code ↔ Antigravity CLI (`agy`)** en el mismo repositorio para ahorrar cuota de Claude.
 Node ≥ 22, sin dependencias. Usa tu sesión OAuth y tu perfil habitual de `agy` (suscripción Google AI Pro).
 
 ## Arquitectura
 
 ```
-Claude ──(Bash)──> bin/agy-bridge.mjs ──> agy -p … --settings <sesión> (cwd = copia desechable del repo)
+Claude ──(Bash)──> bin/agy-bridge.mjs ──> agy -p … --settings <sesión> (cwd = el repo real; --isolation copy: copia)
                         │                      │
                         │  log de agy ─> guardas en vivo: permiso efectivo, modelo y grupo de cuota,
                         │                ruta de suscripción, conversación, workspace
@@ -19,10 +19,11 @@ Claude ──(Bash)──> bin/agy-bridge.mjs ──> agy -p … --settings <ses
 
 | Pieza | Archivo |
 |---|---|
-| CLI (`start`, `continue`, `show`, `outcome`, `stats`, `quota`, `sessions`, `cancel`, `drop`, `doctor`) | `bin/agy-bridge.mjs` |
-| Turno de delegación (bloqueo, prechequeos, clasificación, registro) | `src/delegate.mjs` |
-| Proceso agy, timeout/cancelación (taskkill /T /F), parser de log y stream | `src/agy.mjs` |
-| Copia del repo, huellas del original, diff por turno | `src/snapshot.mjs` |
+| CLI (`start`, `continue`, `verify`, `revert`, `show`, `outcome`, `stats`, `quota`, `sessions`, `cancel`, `drop`, `doctor`, `skill`) | `bin/agy-bridge.mjs` |
+| Turno de delegación (bloqueos, prechequeos, clasificación, registro) | `src/delegate.mjs` |
+| Proceso agy, timeout/cancelación (taskkill /T /F), parser de log y stream, ocultación de credenciales | `src/agy.mjs` |
+| Modo directo: árboles git con índice temporal, diff y reversión por turno | `src/tree.mjs` |
+| Modo copia: copia del repo, huellas del original | `src/snapshot.mjs` |
 | Prompt, extracción del informe, verificación, resumen compacto | `src/report.mjs` |
 | Settings de sesión (modos nativos + deny de credenciales) | `src/permissions.mjs`, `config/profiles.json` |
 | Modelos y cuota | `src/models.mjs`, `config/models.json` |
@@ -31,33 +32,54 @@ Claude ──(Bash)──> bin/agy-bridge.mjs ──> agy -p … --settings <ses
 
 ## Decisiones
 
-- **Copia desechable + modos nativos de agy.** agy trabaja sobre `.state/ws/<sesión>` (archivos rastreados y no
-  ignorados, sin secretos ni >1 MB, con `git` propio) en **Auto mode** con `toolPermission: request-review` y el
-  sandbox de terminal. Auto (Windows 11 24H2+, cuentas personales) edita dentro del workspace, ejecuta comandos en
-  el sandbox, un revisor evalúa los que salen de él, y lo destructivo pide confirmación — que en headless se
-  deniega y termina el turno (falla cerrado). Así Gemini puede **investigar, ejecutar pruebas e implementar**; lo
-  que escriba solo llega al original como **parche** que Claude revisa. La copia protege el repo; **no** es un
-  aislamiento del sistema: eso lo aportan el sandbox de agy y los permisos.
-- **Copia ≠ aislamiento.** La copia protege el repo original de las herramientas de archivo y de los comandos que
-  trabajan en el directorio actual. El **aislamiento del proceso** (que un comando no escriba fuera de la copia ni
-  lea credenciales por la shell) solo lo da el sandbox de terminal de agy. Ver §Rendimiento y sandbox.
-- **Única regla propia:** `deny` de *lectura* de credenciales de tu perfil (`.ssh`, `.aws`, `.npmrc`,
-  `oauth_creds.json`, `AppData\Roaming`…), porque Auto lee fuera del workspace sin preguntar. Escribir fuera ya pide
-  confirmación en Auto. No se deniegan carpetas enteras (`AppData`, `.gemini`): ahí están el temporal y el
-  scratch que Auto necesita. Más `trustedWorkspaces` = copia y `useG1Credits:false` (sin créditos de pago).
-- **Tu perfil habitual de agy**, sin perfiles paralelos: las conversaciones del puente aparecen en tu historial y
-  `start --conversation <ID>` **adopta** cualquier conversación existente (también creada fuera del puente),
-  reanudándola sobre la copia del repo indicado.
+- **Modo directo (por defecto): mismo repo, mismo entorno.** Gemini trabaja en la raíz git del proyecto con sus
+  dependencias, `.env`, configuración local y servicios, como en tu Antigravity habitual. Corre en **Auto mode**
+  con `toolPermission: request-review` y el sandbox de terminal:
+  - edita y ejecuta pruebas o scripts sin preguntar;
+  - lo destructivo o fuera del proyecto pide confirmación, que en headless se deniega y termina el turno;
+  - el sandbox deja `.git` en solo lectura, así que Gemini no puede commitear ni mover HEAD.
+- **Trabajo secuencial.** Un bloqueo por repo impide dos turnos de agy (o `verify`/`revert`) a la vez sobre el
+  mismo repo, también entre sesiones distintas. Claude no edita ese repo mientras Gemini trabaja (regla de la
+  skill). Los cambios que Claude o tú hagáis entre turnos no se atribuyen a Gemini, y en el siguiente `continue`
+  Gemini recibe la lista de archivos tocados.
+- **Registro de cada turno sin tocar tu git.** Antes y después del turno se toma una instantánea del árbol de
+  trabajo: copia de `.git/index` → índice temporal → `git add -A` → `git write-tree`.
+  - Qué capta: archivos seguidos y nuevos no ignorados, y los borrados.
+  - Qué no toca: tu índice (ni lo preparado), HEAD, ramas, stash ni tus cambios sin commit. Solo se añaden
+    objetos sueltos a `.git/objects`, que `git gc` limpia.
+  - Qué se obtiene: el diff entre las dos instantáneas, que es exactamente lo que cambió en el turno aunque ya
+    tuvieras cambios sin commit.
+  - Comprobado con un repo sin commits, merge en conflicto en curso, HEAD separado, nombres con espacios y
+    acentos, archivos preparados a medias y `autocrlf=true`.
+- **Reversión segura.** `revert RUN_ID` devuelve los archivos del turno a su estado previo solo si siguen
+  exactamente como los dejó ese turno. Si alguno cambió después, no toca nada e informa del conflicto. Restaura
+  los bytes exactos cuando el índice permite saber la forma original (finales de línea); si no, lo mismo que haría
+  `git checkout`.
+- **Modo copia (`--isolation copy`), alternativa.** Copia desechable sin secretos ni ignorados; los cambios llegan
+  al original como parche (`applyHint`). Sirve para trabajo en paralelo o repos sin git. No hay worktrees: la
+  copia ya cubre el paralelismo y un worktree tendría los mismos problemas de dependencias.
+- **Única regla propia:** `deny` de *lectura* de credenciales de **tu perfil de usuario** (`.ssh`, `.aws`, `.npmrc`,
+  `oauth_creds.json`, `AppData\Roaming`…), porque Auto lee fuera del workspace sin preguntar. **No** se bloquea
+  `.env` ni la configuración del proyecto. Más `trustedWorkspaces` = el repo y `useG1Credits:false` (sin créditos
+  de pago).
+- **Credenciales fuera de los registros.** Gemini puede leer `.env`, pero el prompt le pide no copiar valores en su
+  informe. El puente oculta valores de claves sensibles (`*_API_KEY=`, `*TOKEN*`, `*PASSWORD*`…) y tokens
+  reconocibles en `stream.jsonl`, `run.json`, el resumen y el stderr guardado.
+- **Tu perfil habitual de agy**, sin perfiles paralelos: las conversaciones del puente aparecen en tu historial, y
+  `start --conversation <ID>` continúa cualquier conversación existente (también creada fuera del puente) **en el
+  mismo directorio**. Una conversación pertenece a una sola sesión del puente.
 - **Conversaciones exactas.** `continue` reanuda solo el ID de la sesión, tras comprobar que su `.db` existe, y el
-  log debe confirmar que agy envió el mensaje a ese ID; nunca se sustituye en silencio. Si el original cambió desde
-  la copia, se niega (o `--refresh` sincroniza y se lo dice al agente).
+  log debe confirmar que agy envió el mensaje a ese ID; nunca se sustituye en silencio.
 - **Solo Gemini del grupo esperado** (ver §Modelos). Se aborta si el log muestra otro modelo/grupo o el endpoint de
   la API de Gemini; se eliminan del entorno `GEMINI_API_KEY`, `AGY_ADC_AUTH`, etc.
 - **Afirmación ≠ evidencia.** Hallazgos: cita literal comprobada en el archivo. Cambios: git diff real. Comandos y
-  pruebas: cruzados con las herramientas que agy ejecutó (un comando denegado no cuenta). Pruebas aprobadas con
-  garantía: `verify`, ejecutado por el puente tras revisar el parche. Sin evidencia en el log de Gemini del grupo
-  esperado por la ruta de suscripción, la ejecución queda `model_unverified` (exit 8), no `completed`.
-  `outcome` cierra el ciclo en el ledger.
+  pruebas: cruzados con las herramientas que agy ejecutó. Solo cuenta lo **terminado**, con el exit code real
+  (`observed`, `exit_mismatch`, `no_exit`, `started_only`, `failed_in_agy`, `not_observed`). `verify` ejecuta
+  pruebas sobre el árbol exacto que dejó el turno; su resultado solo vuelve a Gemini si el código no cambió antes
+  del siguiente turno.
+- **Modelo confirmado.** Sin evidencia en el log de Gemini del grupo esperado por la ruta de suscripción, la
+  ejecución queda `model_unverified` (exit 8). La variante real ("Gemini 4 Neon (Low)" frente a `neon-high`) se
+  registra, se avisa si difiere y `stats` agrupa por ella. `outcome` cierra el ciclo en el ledger.
 
 ### Simplificado o descartado (y por qué)
 - **Lista propia de comandos permitidos y `--allow-cmd`** (36 reglas): sustituidas por Auto nativo. Restringían
@@ -66,8 +88,12 @@ Claude ──(Bash)──> bin/agy-bridge.mjs ──> agy -p … --settings <ses
   historial e impedía reanudar tus conversaciones. Además, la ejecución real mostró que las llamadas siguientes
   de un turno leen ese contexto de caché (`cache_read_tokens`), así que el ahorro real era menor.
 - **`strict`:** en headless cancela el turno ante cualquier comando no listado (verificado en la 1.ª prueba real).
-- Plugins comunitarios, servidor MCP/ACP, subagentes de Claude (no ahorran cuota) y `git worktree` (toca el repo
-  original y no excluye secretos), como en la versión anterior.
+- **Copia como modo por defecto (V1.1):** obligaba a reinstalar o enlazar dependencias, perdía `.env` y la
+  configuración local, rompía la continuidad de rutas con tus conversaciones y añadía un paso de aplicar parches
+  (con conflictos y finales de línea). Sustituida por el modo directo; se conserva como `--isolation copy`.
+- **`git worktree --detach` para paralelismo:** no se implementó. Tiene los mismos problemas de dependencias que
+  la copia, y esta ya cubre el caso.
+- Plugins comunitarios, servidor MCP/ACP y subagentes de Claude (no ahorran cuota).
 
 ## Rendimiento y sandbox
 
@@ -85,28 +111,31 @@ compilar-probar el coste crece con cada comando, que es lo que notas en tu uso h
 Decisión V1:
 - **Sandbox activado por defecto, como interruptor único** (`config/profiles.json` → `sandbox.enabled`, o
   `AGY_BRIDGE_SANDBOX=0` para una sesión). El log de agy confirma si se activó y el resumen avisa si no.
-- **Verificación pesada fuera del agente, después de revisar:** `agy-bridge verify --session N --cmd "CMD"`.
-  El puente la ejecuta a velocidad nativa, sin sandbox, solo si el workspace coincide exactamente con el último
-  parche capturado (`git status` limpio), es decir, con lo que se revisó. Su resultado entra en el prompt del
-  siguiente `continue` (una sola vez). El comando lo escribe Claude o tú; nunca se toma del informe de Gemini.
-  Lo que ejecuta (tests, scripts de `package.json`…) es código que Gemini pudo modificar: por eso el turno ya no
-  ejecuta nada por su cuenta (`--verify` en start/continue se rechaza) y revisar el parche va primero.
-  Si la verificación deja archivos nuevos en el workspace, se avisa: no forman parte del parche.
+- **Pruebas pesadas en nativo.** En modo directo Claude puede ejecutar las pruebas en el propio repo. `agy-bridge
+  verify --session N --cmd "CMD"` hace lo mismo y, si fallan, envía la salida a Gemini en el siguiente `continue`.
+  - Solo se ejecuta sobre el árbol exacto que dejó el último turno.
+  - El comando lo escribe Claude o tú; nunca se toma del informe de Gemini.
+  - El turno no ejecuta nada por su cuenta: `--verify` en start/continue se rechaza.
+  - Si la verificación modifica archivos (snapshots, artefactos), se avisa.
+- **El sandbox parece impedir escribir en rutas ignoradas por git** (`node_modules`, `dist`, cachés). Indicios: el
+  `EPERM` en la 4.ª ejecución y un [hilo del foro de Google](https://discuss.ai.google.dev/t/sandboxed-terminal-looses-ability-to-use-venv-node-modules-or-anything-in-gitignore/125981).
+  Builds e instalaciones conviene que los ejecute Claude o `verify`; el prompt pide a Gemini que informe del
+  bloqueo en vez de insistir.
 - **Qué pierdes con `enabled: false`** (más rápido, como tu Antigravity habitual): los comandos de Gemini corren
-  como tú y pueden escribir fuera de la copia (incluido el repo original o lo enlazado con `--link`), leer
-  credenciales con la shell (las reglas deny solo cubren las herramientas de archivo) y usar la red sin el proxy.
-  Siguen: Auto con `request-review` (lo destructivo se deniega en headless), el revisor de seguridad de agy, la
-  copia para las herramientas de archivo, el aviso si el original cambia durante la ejecución y la revisión del
-  parche. Recomendación: mantenerlo activado hasta tener historial de implementaciones reales; si las pruebas de
-  tus repos resultan lentas, desactivarlo es razonable para repos propios.
+  como tú, también fuera del repo, y usan la red sin el proxy. Siguen activos:
+  - Auto con `request-review` (lo destructivo se deniega en headless);
+  - el revisor de seguridad de agy;
+  - el diff por turno y `revert`.
 - **Limitación comprobada (2026-11-22):** con `enabled: false`, agy acepta `agentMode: auto` +
   `enableTerminalSandbox: false` (`/config`, 0 tokens) y el log de arranque no activa el sandbox de sesión, pero la
   [documentación oficial](https://antigravity.google/docs/agent-settings.md) indica que **Auto activa el sandbox
   automáticamente**. Sin una ejecución real no se sabe cuál prevalece, así que `enabled: false` **no garantiza**
   ni velocidad ni ausencia de aislamiento. Desactivarlo de verdad exigiría salir de Auto, y en headless eso hace
   que se denieguen los comandos. Por eso el interruptor se mantiene en `true` y el aviso del resumen lo explica.
-- Sobrecoste propio del puente: ≈1,4 s por ejecución (copia, git, verificación, registro) en un repo pequeño, más
-  una consulta `/usage` (≈4,8 s); la posterior se reutiliza como previa de la siguiente durante 10 min.
+- Sobrecoste propio del puente: dos instantáneas de árbol por turno, más una consulta `/usage` (≈4,8 s) cuya
+  respuesta posterior se reutiliza como previa de la siguiente durante 10 min. Las instantáneas aprovechan la
+  caché de stat del índice: git solo vuelve a leer lo modificado. Medido: 0,4-0,6 s por instantánea en un repo de
+  5 000 archivos y 100 MB, con `node_modules` ignorado y cambios sin commit (≈1 s por turno).
 
 ## Skill de Claude Code (V1)
 
@@ -115,12 +144,14 @@ node bin/agy-bridge.mjs skill install     # unión ~/.claude/skills/agy-delegate
 node bin/agy-bridge.mjs skill status
 node bin/agy-bridge.mjs skill uninstall   # quita solo la unión; no toca nada ajeno
 ```
-Tras instalar, abre una sesión nueva de Claude Code. Claude decide cuándo delegar según la skill: trabajo que le
-costaría muchas llamadas o lecturas, autocontenido y barato de verificar; nada trivial ni dependiente de
-decisiones del usuario. Lo anuncia en una línea, verifica en proporción al riesgo y registra `outcome`. Para una
-sesión sin delegación basta con decírselo ("no delegues"); para desactivarla del todo, `skill uninstall`.
-Implementaciones: alcance inicial limitado (cambios acotados, revisión completa del parche y después `verify`)
-hasta que `stats` muestre implementaciones aceptadas.
+Tras instalar, abre una sesión nueva de Claude Code. La skill trata a Gemini como un colaborador competente.
+- **Cuándo delega:** Claude decide sin umbrales rígidos. Delega investigaciones, implementaciones, refactors,
+  depuración y pruebas cuando entregarlas le ahorre esfuerzo sustancial. Nada trivial ni dependiente de decisiones
+  tuyas.
+- **Mientras Gemini trabaja:** Claude lo anuncia en una línea y no edita ese repo.
+- **Después:** revisa el diff en proporción al riesgo, ejecuta las pruebas, usa como mucho uno o dos `continue` y
+  registra `outcome`.
+- **Desactivar:** para una sesión, basta con decir «no delegues»; del todo, `skill uninstall`.
 
 ## Modelos y cuota
 
@@ -144,7 +175,8 @@ Selección (`config/models.json`, editable): `--model` > `--tier` > tabla `kinds
 
 Hydrogen sigue disponible con `--model`. Orchestrator excluido (reparte entre modelos; no verificable).
 Antes de cada turno se consulta `/usage`: bajo umbral (semanal < 10 %, 5 h < 5 %) se bloquea (exit 9) antes de
-crear nada; si `/usage` falla, también se bloquea (exit 9; `quota.check=false` lo omite a sabiendas); nunca se cambia de grupo en silencio. Después se vuelve a consultar y el ledger guarda el **consumo
+crear nada. Si `/usage` falla o no informa del grupo del modelo elegido, también se bloquea (exit 9;
+`quota.check=false` lo omite a sabiendas). Nunca se cambia de grupo en silencio. Después se vuelve a consultar y el ledger guarda el **consumo
 medido** (aprox.: incluye cualquier uso simultáneo de la cuenta). `stats` agrupa por kind · modo · modelo con
 corroboración, `outcome` y cuota: es la base para ajustar la tabla con datos.
 
@@ -181,17 +213,18 @@ node bin/agy-bridge.mjs start --repo D:\proyecto --session auth-bug --kind bug-h
 node bin/agy-bridge.mjs start --repo D:\proyecto --session retoma --conversation <ID-de-agy> --task "…"
 node bin/agy-bridge.mjs continue --session auth-bug --task "Profundiza en F2"
 node bin/agy-bridge.mjs start --repo D:\proyecto --session fix --mode write --kind impl --task "…"
-node bin/agy-bridge.mjs show <RUN_ID> --section patch      # revisar primero
-node bin/agy-bridge.mjs verify --session fix --cmd "npm test"
+node bin/agy-bridge.mjs show <RUN_ID> --section patch      # diff del turno (ya está aplicado en el repo)
+node bin/agy-bridge.mjs verify --session fix --cmd "npm test"   # opcional: si falla, vuelve a Gemini en continue
+node bin/agy-bridge.mjs revert <RUN_ID>                    # deshacer el turno si nadie tocó esos archivos después
 node bin/agy-bridge.mjs show <RUN_ID> --section findings   # summary|findings|changes|commands|uncertainties|next|patch|prompt|raw
 node bin/agy-bridge.mjs outcome <RUN_ID> --result accepted --note "…"
 node bin/agy-bridge.mjs stats
+node bin/agy-bridge.mjs start --repo D:\proyecto --isolation copy --session paralelo --task "…"   # copia desechable
 ```
-Escritura: el parche se aplica con el `applyHint` de `show --section changes` (`--link node_modules` si las
-pruebas necesitan dependencias: la unión es escribible, está dentro del workspace y apunta al original, así que
-queda fuera de la protección de la copia y sus cambios no salen en el parche; el resumen lo avisa siempre).
+Modo copia: el parche se aplica con el `applyHint` de `show --section changes`. Con `--link node_modules`, la
+unión es escribible y apunta al original, así que queda fuera de la protección de la copia (el resumen lo avisa).
 
-Códigos de salida: 0 ok · 2 uso · 3 agy (incl. `permission_denied`) · 4 timeout · 5 cancelado · 6 sesión ocupada ·
+Códigos de salida: 0 ok · 2 uso · 3 agy (incl. `permission_denied`) · 4 timeout · 5 cancelado · 6 sesión o repo ocupados ·
 7 salida inválida · 8 integridad · 9 cuota. Turnos: tope de seguridad 12; 2 turnos seguidos fallidos o sin
 respaldo bloquean el siguiente (`rework_loop`); `--force-turn` lo salta.
 
@@ -201,12 +234,19 @@ respaldo bloquean el siguiente (`rework_loop`); `--force-turn` lo salta.
 - Lo que el revisor de Auto retiene termina el turno (`permission_denied`); se ve en el resumen con el stderr.
 - Una conversación pertenece a una sola sesión del puente (adoptarla desde otra da `conversation_in_use`). El
   puente no puede detectar si la tienes abierta a la vez en tu Antigravity: no lo hagas en paralelo.
-- La copia no incluye historial git ni archivos ignorados; copiar repos grandes cuesta segundos.
-- Los logs de agy (`.state/runs/*/agy.log`) contienen tu correo: no compartirlos.
+- **Modo directo:**
+  - Si Claude o tú editáis el repo *mientras* Gemini trabaja, esos cambios aparecen en el diff del turno. La
+    coordinación depende de la regla de la skill; el puente solo serializa los turnos de agy.
+  - No se registran los cambios en archivos ignorados por git (`.env`, `dist`…) ni dentro de submódulos.
+  - `revert` restaura contenido de git: no recupera archivos ignorados que Gemini hubiera borrado.
+  - Archivos grandes no ignorados se vuelven a hashear al cambiar: coste proporcional a lo modificado.
+- La ocultación de credenciales cubre nombres y formatos habituales, no cualquier secreto posible. `agy.log`
+  (log interno de agy) no se reescribe: contiene tu correo y no debe compartirse.
+- Modo copia: no incluye historial git ni archivos ignorados; copiar repos grandes cuesta segundos.
 
 ## Pendiente
-1. Validado en la 3.ª ejecución: Auto edita en headless sin denegaciones y el parche aplica (entonces con el antiguo
-   `--verify`, hoy `verify` tras revisar).
+1. Validado en la 3.ª ejecución (modo copia): Auto edita en headless sin denegaciones. Falta la primera
+   implementación real en **modo directo**; se hará con el primer uso cotidiano (revisión del diff y `outcome`).
 2. Sandbox desactivado: ver la limitación en «Rendimiento y sandbox». Antes de usar `enabled: false` hay que hacer
    una ejecución real para saber si Auto lo reactiva.
 3. Con ~20-30 ejecuciones registradas, ajustar `config/models.json` por kind con `stats`.

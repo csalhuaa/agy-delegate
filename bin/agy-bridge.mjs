@@ -7,22 +7,24 @@ import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import { loadConfig, sanitizedEnv, ROOT } from '../src/config.mjs';
 import { buildAgySettings } from '../src/permissions.mjs';
-import { delegate, storeUsage, verifySession } from '../src/delegate.mjs';
+import { delegate, storeUsage, verifySession, revertRun } from '../src/delegate.mjs';
 import { killTree, isAlive } from '../src/agy.mjs';
 import { queryUsage, quotaCheck, pct } from '../src/models.mjs';
-import { BridgeError, EXIT, readJson, loadSession, readLock, readLedger, appendLedger, checkName } from '../src/store.mjs';
+import { BridgeError, EXIT, readJson, loadSession, readLock, readLedger, appendLedger, checkName, median } from '../src/store.mjs';
 
-const HELP = `agy-bridge — delega tareas a Antigravity (Gemini) sobre una copia desechable del repo
+const HELP = `agy-bridge — delega tareas a Antigravity (Gemini) en el repo real (modo directo, por defecto)
 
   start    --repo DIR (--task TEXTO | --task-file F|-) [--session N] [--mode read|write]
            [--kind ETIQUETA] [--tier light|standard|deep|argon] [--model ID] [--allow-argon]
            [--timeout S] [--conversation ID]
-           (--conversation: adopta una conversación existente de agy, p. ej. creada en tu Antigravity)
-           [--exclude RUTA]... [--link node_modules]...         nueva conversación
-  continue --session N (--task ... | --task-file ...) [--refresh | --allow-stale]
-           [--timeout S] [--force-turn]                       reanuda EXACTAMENTE esa conversación
-  verify   --session N --cmd "CMD" [--verify-timeout S]    tras REVISAR el parche: ejecuta CMD en el workspace
-           (nativo, sin sandbox; solo si el workspace es idéntico al parche); el resultado va al próximo continue
+           (--conversation: continúa una conversación existente de agy, p. ej. creada en tu Antigravity)
+           [--isolation direct|copy]   copy: copia desechable (paralelismo o repos sin git)
+           [--exclude RUTA]... [--link node_modules]...  (solo copy)
+  continue --session N (--task ... | --task-file ...) [--timeout S] [--force-turn]
+           [--refresh | --allow-stale]  (solo copy)            reanuda EXACTAMENTE esa conversación
+  verify   --session N --cmd "CMD" [--verify-timeout S]    ejecuta CMD sobre el código exacto del último turno
+           (nativo, sin sandbox); si falla, el resultado va a Gemini en el próximo continue
+  revert   RUN_ID     deshace los cambios de ese turno (modo directo) solo si nadie los tocó después
   show     RUN_ID [--section summary|findings|changes|commands|uncertainties|next|patch|raw|prompt]
   outcome  RUN_ID --result accepted|rework|rejected [--note TEXTO]
   quota    estado de cuota por grupo (agy -p /usage, sin gastar cuota)
@@ -35,7 +37,7 @@ Códigos de salida: 0 ok · 1 error · 2 uso · 3 agy · 4 timeout · 5 cancelad
 
 const OPTIONS = {
   repo: { type: 'string' }, task: { type: 'string' }, 'task-file': { type: 'string' }, session: { type: 'string' },
-  mode: { type: 'string' }, model: { type: 'string' }, tier: { type: 'string' }, 'allow-argon': { type: 'boolean' }, timeout: { type: 'string' }, verify: { type: 'string' }, cmd: { type: 'string' },
+  mode: { type: 'string' }, model: { type: 'string' }, tier: { type: 'string' }, 'allow-argon': { type: 'boolean' }, timeout: { type: 'string' }, verify: { type: 'string' }, cmd: { type: 'string' }, isolation: { type: 'string' },
   'verify-timeout': { type: 'string' }, kind: { type: 'string' }, exclude: { type: 'string', multiple: true },
   link: { type: 'string', multiple: true }, conversation: { type: 'string' }, refresh: { type: 'boolean' }, 'allow-stale': { type: 'boolean' },
   'force-turn': { type: 'boolean' }, section: { type: 'string' }, result: { type: 'string' }, note: { type: 'string' },
@@ -70,7 +72,7 @@ function show(cfg, runId, section = 'summary') {
   switch (section) {
     case 'summary': return fs.readFileSync(path.join(dir, 'compact.txt'), 'utf8');
     case 'findings': return JSON.stringify(v?.findings.map((f, i) => ({ ...f, evidence: f.evidence.map((e, j) => ({ ...e, quote: run.report.findings[i].evidence[j]?.quote })) })) ?? [], null, 2);
-    case 'changes': return JSON.stringify({ verified: v?.changes ?? run.changes, claimed: run.report?.changes ?? [], patch: run.patch, applyHint: run.applyHint }, null, 2);
+    case 'changes': return JSON.stringify({ verified: v?.changes ?? run.changes, claimed: run.report?.changes ?? [], patch: run.patch, applyHint: run.applyHint, revertHint: run.revertHint ?? null }, null, 2);
     case 'commands': return JSON.stringify({ claimed: { commands: v?.commands ?? [], tests: v?.tests ?? [] }, observedToolCalls: run.toolCalls, localVerify: run.verifyCmd }, null, 2);
     case 'uncertainties': return (run.report?.uncertainties ?? []).map((u) => `- ${u}`).join('\n') || '(ninguna)';
     case 'next': return (run.report?.next_steps ?? []).map((u) => `- ${u}`).join('\n') || '(ninguno)';
@@ -87,7 +89,8 @@ function stats(cfg) {
   const runs = entries.filter((e) => e.type === 'run');
   const groups = new Map();
   for (const r of runs) {
-    const k = `${r.kind ?? '(sin etiqueta)'} · ${r.mode} · ${r.model}`;
+    // Agrupa por el modelo que el log confirmó (variante incluida), no solo por el pedido.
+    const k = `${r.kind ?? '(sin etiqueta)'} · ${r.mode} · ${r.modelActual ?? r.model}`;
     const g = groups.get(k) ?? { runs: 0, completed: 0, corroborated: 0, partial: 0, unsupported: 0, accepted: 0, rework: 0, rejected: 0, pending: 0, wall: [], quota: [] };
     const qd = r.quotaDelta?.['5h'] ?? r.quotaDelta?.weekly;
     if (qd != null) g.quota.push(qd);
@@ -101,8 +104,8 @@ function stats(cfg) {
   }
   const lines = [`${runs.length} ejecuciones registradas`];
   for (const [k, g] of groups) {
-    const med = g.wall.sort((a, b) => a - b)[Math.floor(g.wall.length / 2)] ?? 0;
-    const qmed = g.quota.sort((a, b) => a - b)[Math.floor(g.quota.length / 2)];
+    const med = median(g.wall) ?? 0;
+    const qmed = median(g.quota);
     lines.push(`${k}: ${g.runs} ejec · completadas ${g.completed} · veredicto ✓${g.corroborated} ~${g.partial} ✗${g.unsupported} · resultado aceptado ${g.accepted} / retrabajo ${g.rework} / rechazado ${g.rejected} / pendiente ${g.pending} · mediana ${Math.round(med / 1000)}s${qmed != null ? ` · cuota mediana ${(qmed * 100).toFixed(2)} pp` : ''}`);
   }
   return lines.join('\n');
@@ -203,9 +206,14 @@ async function main(argv) {
         action: cmd, session: values.session, repo: values.repo, task: readTask(values), mode: values.mode, model: values.model,
         timeoutSec: num(values.timeout, 'timeout'), verify: values.verify,
         kind: values.kind, tier: values.tier, allowArgon: values['allow-argon'], refresh: values.refresh, allowStale: values['allow-stale'], forceTurn: values['force-turn'],
-        excludes: values.exclude, links: values.link, conversation: values.conversation, onCancelHook: (fn) => { cancel = fn; },
+        excludes: values.exclude, links: values.link, conversation: values.conversation, isolation: values.isolation, onCancelHook: (fn) => { cancel = fn; },
       });
       console.log(values.json ? JSON.stringify({ exitCode, runId: run.runId, status: run.status, verdict: run.verification?.verdict ?? null }) : compact);
+      return exitCode;
+    }
+    case 'revert': {
+      const { exitCode, text } = revertRun(cfg, positionals[0]);
+      console.log(text);
       return exitCode;
     }
     case 'verify': {
@@ -226,7 +234,7 @@ async function main(argv) {
       for (const f of fs.readdirSync(cfg.sessionsDir).filter((x) => x.endsWith('.json') && !x.endsWith('.fingerprint.json'))) {
         const s = readJson(path.join(cfg.sessionsDir, f));
         const lock = readLock(cfg, s.name);
-        console.log(`${s.name}\t${s.mode}\tturnos=${s.turns}\tconv=${s.conversationId ?? '-'}\t${lock ? `EN USO pid ${lock.pid}\t` : ''}${s.repo}`);
+        console.log(`${s.name}\t${s.mode}\t${s.isolation ?? 'copy'}\tturnos=${s.turns}\tconv=${s.conversationId ?? '-'}\t${lock ? `EN USO pid ${lock.pid}\t` : ''}${s.repo}`);
       }
       return EXIT.ok;
     }
@@ -246,9 +254,11 @@ async function main(argv) {
       const s = loadSession(cfg, checkName(values.session));
       if (!s) throw new BridgeError('session_missing', 'No existe esa sesión', EXIT.usage);
       if (readLock(cfg, s.name)) throw new BridgeError('session_busy', 'La sesión está en uso', EXIT.conflict);
-      fs.rmSync(s.ws, { recursive: true, force: true });
+      // Solo se borra la COPIA de una sesión en modo copia; en modo directo el workspace es el repo real.
+      const copyWs = (s.isolation ?? 'copy') === 'copy' && path.resolve(s.ws).toLowerCase().startsWith(path.resolve(cfg.workspacesDir).toLowerCase() + path.sep);
+      if (copyWs) fs.rmSync(s.ws, { recursive: true, force: true });
       for (const suf of ['.json', '.fingerprint.json']) fs.rmSync(path.join(cfg.sessionsDir, s.name + suf), { force: true });
-      console.log(`Sesión ${s.name} eliminada (la conversación ${s.conversationId ?? '-'} sigue en agy).`);
+      console.log(`Sesión ${s.name} eliminada${copyWs ? ' junto con su copia' : ' (el repo no se toca)'}; la conversación ${s.conversationId ?? '-'} sigue en agy.`);
       return EXIT.ok;
     }
     case 'doctor': console.log(doctor(cfg)); return EXIT.ok;

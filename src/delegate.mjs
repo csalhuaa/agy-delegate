@@ -1,11 +1,13 @@
 // Un turno de delegación: start (conversación nueva, o adoptada por ID con --conversation) o continue.
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { sanitizedEnv, ROOT } from './config.mjs';
 import { buildAgySettings, outsideWorkspacePaths, sandboxEnabled, agyFlags } from './permissions.mjs';
-import { runAgy, parseAgyLog, parseStream, isGeminiLabel, excerpt } from './agy.mjs';
-import { createSnapshot, fingerprint, diffFingerprints, captureTurnChanges, gitPrefix, git, BRIDGE_DIR } from './snapshot.mjs';
+import { runAgy, parseAgyLog, parseStream, isGeminiLabel, excerpt, redact } from './agy.mjs';
+import { createSnapshot, fingerprint, diffFingerprints, captureTurnChanges, gitPrefix, BRIDGE_DIR } from './snapshot.mjs';
+import { repoRoot, treeSnapshot, treeChanges, treeDiffEntries, gitState, revertTurn } from './tree.mjs';
 import { buildPrompt, extractReport, verifyReport, renderCompact } from './report.mjs';
 import { selectModel, labelFamily, queryUsage, quotaCheck, quotaDelta, QUOTA_ERROR_RE } from './models.mjs';
 import {
@@ -47,6 +49,12 @@ export function storeUsage(cfg, u) {
   return u;
 }
 
+// Bloqueo por repo (modo directo): Claude, verify y revert esperan a que termine el turno de agy.
+const repoLockName = (root) => `repo-${crypto.createHash('sha1').update(path.resolve(root).toLowerCase()).digest('hex').slice(0, 16)}`;
+const VARIANT_RE = /-(minimal|low|medium|high|max)$/i;
+const idVariant = (id) => (id.match(VARIANT_RE)?.[1] ?? '').toLowerCase() || null;
+const labelVariant = (label) => (label.match(/\(([^)]+)\)\s*$/)?.[1] ?? '').toLowerCase() || null;
+
 function sessionOwning(cfg, conversationId) {
   if (!fs.existsSync(cfg.sessionsDir)) return null;
   for (const f of fs.readdirSync(cfg.sessionsDir).filter((x) => x.endsWith('.json') && !x.endsWith('.fingerprint.json'))) {
@@ -55,45 +63,82 @@ function sessionOwning(cfg, conversationId) {
   return null;
 }
 
+function lockSessionAndRepo(cfg, session) {
+  const lock = acquireLock(cfg, session.name);
+  let repoLock = null;
+  try { if (session.isolation === 'direct') repoLock = acquireLock(cfg, repoLockName(session.root), `El repo ${session.root} (otro turno de agy, verify o revert)`); } catch (e) { lock.release(); throw e; }
+  return { release() { repoLock?.release(); lock.release(); } };
+}
+
 /**
- * Verificación local tras REVISAR el parche: ejecuta el comando que escribe Claude o el usuario (nunca uno
- * propuesto por Gemini) sobre el workspace de la sesión, a velocidad nativa y sin sandbox. Solo corre si el
- * workspace coincide exactamente con el último parche capturado, es decir, con lo que se revisó.
+ * Verificación local: ejecuta el comando que escribe Claude o el usuario (nunca uno propuesto por Gemini)
+ * a velocidad nativa y sin sandbox. Queda ligada al árbol exacto que se verificó: solo corre si el código
+ * coincide con el que dejó el último turno (lo revisado) y su resultado solo se envía a Gemini si el
+ * código no cambió antes del siguiente turno.
  */
 export function verifySession(cfg, { session: name, command, timeoutSec = 300 }) {
   if (!command?.trim()) throw new BridgeError('usage', 'Falta --cmd "COMANDO" (p. ej. "npm test").', EXIT.usage);
   const session = loadSession(cfg, checkName(name));
   if (!session) throw new BridgeError('session_missing', `No existe la sesión "${name}".`, EXIT.usage);
   if (!session.lastRunId) throw new BridgeError('usage', 'La sesión no tiene ningún turno que verificar.', EXIT.usage);
-  const lock = acquireLock(cfg, session.name);
+  session.isolation ??= 'copy';
+  session.root ??= session.ws;
+  const locks = lockSessionAndRepo(cfg, session);
   try {
-    const dirty = git(session.ws, ['status', '--porcelain', '--untracked-files=all']).trim();
-    if (dirty) throw new BridgeError('workspace_changed', `El workspace cambió después del último turno; no coincide con el parche revisado:\n${excerpt(dirty, 600)}`, EXIT.integrity);
     const runDir = path.join(cfg.runsDir, session.lastRunId);
     const runPath = path.join(runDir, 'run.json');
     const run = JSON.parse(fs.readFileSync(runPath, 'utf8'));
-    const head = git(session.ws, ['rev-parse', 'HEAD']).trim();
+    const tree = treeSnapshot(session.root, runDir);
+    const expected = run.postTree ?? session.lastPostTree;
+    // También vale el estado que dejó una verificación anterior de este mismo turno (p. ej. snapshots de pruebas).
+    if (expected && tree !== expected && tree !== session.lastVerify?.tree) {
+      const files = treeDiffEntries(session.root, expected, tree).map((e) => e.path);
+      throw new BridgeError('workspace_changed', `El código cambió después del último turno (${files.slice(0, 8).join(', ')}${files.length > 8 ? '…' : ''}); no coincide con lo que dejó Gemini. Ejecuta las pruebas directamente o haz un nuevo turno.`, EXIT.integrity);
+    }
     const v = runVerify(command, session.ws, timeoutSec, sanitizedEnv().env, runDir);
-    const after = git(session.ws, ['status', '--porcelain', '--untracked-files=all']).trim();
-    v.head = head;
-    v.leftChanges = after ? excerpt(after, 600) : null; // p. ej. artefactos de build; no forman parte del parche
+    const after = treeSnapshot(session.root, runDir);
+    v.tree = tree;
+    v.leftChanges = after !== tree ? excerpt(treeDiffEntries(session.root, tree, after).map((e) => `${e.status} ${e.path}`).join(', '), 600) : null;
     run.verifyCmd = v;
     if (run.report) run.verification = verifyReport({ report: run.report, ws: session.ws, mode: run.mode, actualChanges: run.changes, toolCalls: run.toolCalls ?? [], verifyCmd: v });
     writeJsonAtomic(runPath, run);
     fs.writeFileSync(path.join(runDir, 'compact.txt'), renderCompact(run));
-    session.lastVerify = { command: v.command, exitCode: v.exitCode, tail: excerpt(v.tail, 1200) };
+    // Si la verificación dejó cambios (snapshots, artefactos), el árbol válido para el feedback es el posterior.
+    session.lastVerify = { command: v.command, exitCode: v.exitCode, tail: excerpt(v.tail, 1200), tree: after };
     session.updatedAt = new Date().toISOString();
     saveSession(cfg, session);
-    appendLedger(cfg, { type: 'verify', runId: run.runId, session: session.name, command: v.command, exitCode: v.exitCode, timedOut: v.timedOut, wallMs: v.wallMs });
+    appendLedger(cfg, { type: 'verify', runId: run.runId, session: session.name, command: v.command, exitCode: v.exitCode, timedOut: v.timedOut, wallMs: v.wallMs, tree });
     const ok = v.exitCode === 0;
     const lines = [
       `verificación local ${run.runId}: \`${v.command}\` → ${v.timedOut ? 'TIMEOUT' : `exit ${v.exitCode}`} ${ok ? '✓' : '✗'} · ${Math.round(v.wallMs / 100) / 10}s${run.verification ? ` · veredicto: ${run.verification.verdict}` : ''}`,
     ];
     if (!ok) lines.push(`salida (final):\n${v.tail}`, `El resultado se enviará a Gemini en el próximo "continue --session ${session.name}".`);
-    if (v.leftChanges) lines.push(`⚠ la verificación dejó cambios en el workspace (no incluidos en el parche): ${v.leftChanges}`);
+    if (v.leftChanges) lines.push(`⚠ la verificación modificó archivos (no son del turno de Gemini): ${v.leftChanges}`);
     return { exitCode: ok ? EXIT.ok : EXIT.failed, text: lines.join('\n') };
   } finally {
-    lock.release();
+    locks.release();
+  }
+}
+
+/**
+ * Revierte los cambios de un turno en modo directo, sin operaciones destructivas sobre trabajo ajeno: solo
+ * si cada archivo sigue exactamente como lo dejó ese turno. Si no, informa del conflicto y no toca nada.
+ */
+export function revertRun(cfg, runId) {
+  const runPath = path.join(cfg.runsDir, runId, 'run.json');
+  if (!/^r[\w-]+$/.test(runId ?? '') || !fs.existsSync(runPath)) throw new BridgeError('no_run', `No existe la ejecución ${runId}`, EXIT.usage);
+  const run = JSON.parse(fs.readFileSync(runPath, 'utf8'));
+  if (run.isolation !== 'direct') throw new BridgeError('usage', 'Solo se revierten turnos en modo directo (en modo copia el original no se modificó).', EXIT.usage);
+  if (run.preTree === run.postTree) return { exitCode: EXIT.ok, text: 'Ese turno no cambió archivos.' };
+  const session = loadSession(cfg, run.session) ?? { name: run.session, isolation: 'direct', root: run.root };
+  const locks = lockSessionAndRepo(cfg, { ...session, isolation: 'direct', root: run.root });
+  try {
+    const r = revertTurn(run.root, run.preTree, run.postTree);
+    appendLedger(cfg, { type: 'revert', runId, ok: r.ok, restored: r.restored.length, conflicts: r.conflicts.length });
+    if (!r.ok) return { exitCode: EXIT.conflict, text: `No se revirtió nada: ${r.conflicts.length} archivo(s) cambiaron después del turno.\n${r.conflicts.map((c) => `  ${c}`).join('\n')}\nRevisa el parche (${run.patch}) y decide qué conservar.` };
+    return { exitCode: EXIT.ok, text: `Revertido ${runId}: ${r.restored.length} archivo(s) vuelven al estado previo al turno.\n${r.restored.map((c) => `  ${c}`).join('\n')}\nLos contenidos del turno siguen en git (árbol ${run.postTree}).` };
+  } finally {
+    locks.release();
   }
 }
 
@@ -123,6 +168,7 @@ export async function delegate(cfg, opts) {
   const runDir = path.join(cfg.runsDir, runId);
   fs.mkdirSync(runDir, { recursive: true });
   let session = existing;
+  let repoLock = null;
   try {
     const mode = existing?.mode ?? opts.mode ?? 'read';
     if (!['read', 'write'].includes(mode)) throw new BridgeError('bad_mode', `Modo inválido: ${mode}`, EXIT.usage);
@@ -152,6 +198,7 @@ export async function delegate(cfg, opts) {
         if (!quotaBefore.ok) throw new BridgeError('quota_unknown', `No se pudo consultar la cuota (${quotaBefore.error}); no se delega sin control de cuota. Revisa "agy-bridge quota"; para omitir el control a sabiendas: quota.check=false en config/models.json.`, EXIT.quota);
         {
           quotaState = quotaCheck(cfg.models, sel.group, quotaBefore);
+          if (quotaState.unknown) throw new BridgeError('quota_unknown', `${quotaState.blocked.join('; ')}: no se puede comprobar la cuota del modelo elegido; no se delega. Revisa "agy-bridge quota".`, EXIT.quota);
           warnings.push(...quotaState.warnings);
           if (!quotaState.ok) {
             const alt = cfg.models.fallback[sel.group];
@@ -185,29 +232,46 @@ export async function delegate(cfg, opts) {
         if (owner) throw new BridgeError('conversation_in_use', `La conversación ${opts.conversation} ya pertenece a la sesión "${owner}". Usa "continue --session ${owner}" o elimínala con "drop".`, EXIT.conflict);
         warnings.push(`conversación adoptada ${opts.conversation}: no la uses a la vez desde tu Antigravity mientras el puente trabaja`);
       }
-      checkQuota();
-      const ws = path.join(cfg.workspacesDir, name);
-      const fp = fingerprint(repo);
-      const snap = createSnapshot(repo, ws, { limits, excludes: opts.excludes ?? [], links: opts.links ?? [] });
-      fs.writeFileSync(path.join(ws, BRIDGE_DIR, 'omitted.txt'), snap.skipped.map((s) => `${s.reason}\t${s.path}`).join('\n'));
-      session = {
-        name, mode, model: sel.model, tier: sel.tier, kind: opts.kind ?? null, modelReason: sel.reason, repo, ws, gitPrefix: gitPrefix(repo), conversationId: opts.conversation ?? null, adopted: Boolean(opts.conversation), turns: 0, createdAt: new Date().toISOString(),
-        sourceFingerprint: fp.hash, sourceHead: fp.head, snapshot: { copied: snap.copied, bytes: snap.bytes, omitted: snap.skipped.length }, links: opts.links ?? [], excludes: opts.excludes ?? [],
+      const isolation = opts.isolation ?? 'direct';
+      if (!['direct', 'copy'].includes(isolation)) throw new BridgeError('usage', `--isolation debe ser direct o copy: ${isolation}`, EXIT.usage);
+      const base = {
+        name, mode, model: sel.model, tier: sel.tier, kind: opts.kind ?? null, modelReason: sel.reason, isolation,
+        conversationId: opts.conversation ?? null, adopted: Boolean(opts.conversation), turns: 0, createdAt: new Date().toISOString(),
       };
-      writeJsonAtomic(path.join(cfg.sessionsDir, `${name}.fingerprint.json`), fp.entries);
+      if (isolation === 'direct') {
+        // Modo directo (por defecto): Gemini trabaja en el repo real, desde su raíz git.
+        const root = repoRoot(repo);
+        if (!root) throw new BridgeError('bad_repo', `${repo} no es un repositorio git: el modo directo necesita git para registrar los cambios de cada turno. Usa --isolation copy.`, EXIT.usage);
+        if (opts.links?.length || opts.excludes?.length) throw new BridgeError('usage', '--link y --exclude solo tienen sentido con --isolation copy.', EXIT.usage);
+        checkQuota();
+        session = { ...base, repo: root, ws: root, root };
+      } else {
+        checkQuota();
+        const ws = path.join(cfg.workspacesDir, name);
+        const fp = fingerprint(repo);
+        const snap = createSnapshot(repo, ws, { limits, excludes: opts.excludes ?? [], links: opts.links ?? [] });
+        fs.writeFileSync(path.join(ws, BRIDGE_DIR, 'omitted.txt'), snap.skipped.map((s) => `${s.reason}\t${s.path}`).join('\n'));
+        session = {
+          ...base, repo, ws, root: ws, gitPrefix: gitPrefix(repo),
+          sourceFingerprint: fp.hash, sourceHead: fp.head, snapshot: { copied: snap.copied, bytes: snap.bytes, omitted: snap.skipped.length }, links: opts.links ?? [], excludes: opts.excludes ?? [],
+        };
+        writeJsonAtomic(path.join(cfg.sessionsDir, `${name}.fingerprint.json`), fp.entries);
+      }
       saveSession(cfg, session);
     } else {
       // Continuar exactamente la conversación registrada; nunca sustituirla en silencio.
       if (!session.conversationId || !UUID_RE.test(session.conversationId)) throw new BridgeError('conversation_missing', `La sesión "${name}" no tiene un ID de conversación válido (¿falló su primer turno?). Inicia una sesión nueva.`, EXIT.integrity);
       if (!fs.existsSync(path.join(cfg.agyHome, 'conversations', `${session.conversationId}.db`))) throw new BridgeError('conversation_missing', `La conversación ${session.conversationId} ya no existe en agy. No se creará otra en su lugar.`, EXIT.integrity);
-      if (!fs.existsSync(path.join(session.ws, '.git'))) throw new BridgeError('workspace_missing', `Falta el snapshot de la sesión: ${session.ws}`, EXIT.integrity);
+      session.isolation ??= 'copy'; // sesiones anteriores a la V1.1
+      session.root ??= session.ws;
+      if (session.isolation === 'copy' && !fs.existsSync(path.join(session.ws, '.git'))) throw new BridgeError('workspace_missing', `Falta el snapshot de la sesión: ${session.ws}`, EXIT.integrity);
       if (session.turns >= limits.maxTurnsPerSession && !opts.forceTurn) throw new BridgeError('turn_limit', `La sesión alcanzó ${session.turns} turnos (tope ${limits.maxTurnsPerSession}). Evalúa si conviene seguir; usa --force-turn para continuar.`, EXIT.usage);
       if ((session.badStreak ?? 0) >= limits.maxConsecutiveBad && !opts.forceTurn) throw new BridgeError('rework_loop', `Los últimos ${session.badStreak} turnos fallaron o no tuvieron respaldo verificable. Repetir rara vez lo arregla: replantea la tarea, hazla tú o usa --force-turn.`, EXIT.usage);
       if (session.turns + 1 >= limits.warnTurnsFrom) warnings.push(`turno ${session.turns + 1}: el historial encarece cada turno; considera una sesión nueva con un resumen`);
       if (!fs.existsSync(session.repo)) throw new BridgeError('bad_repo', `El repo original ya no existe: ${session.repo}`, EXIT.integrity);
       checkQuota();
-      const now = fingerprint(session.repo);
-      if (now.hash !== session.sourceFingerprint) {
+      const now = session.isolation === 'copy' ? fingerprint(session.repo) : null;
+      if (now && now.hash !== session.sourceFingerprint) {
         const prevEntries = JSON.parse(fs.readFileSync(path.join(cfg.sessionsDir, `${name}.fingerprint.json`), 'utf8'));
         const d = diffFingerprints({ head: session.sourceHead, entries: prevEntries }, now);
         const desc = `${d.headChanged ? 'HEAD cambió; ' : ''}${d.changed.length} archivo(s): ${d.changed.slice(0, 8).join(', ')}${d.changed.length > 8 ? '…' : ''}`;
@@ -228,9 +292,23 @@ export async function delegate(cfg, opts) {
     }
 
     const turn = session.turns + 1;
+    const direct = session.isolation === 'direct';
     // Reanudar = la sesión ya tiene conversación (continue, o start adoptando un ID).
     const resuming = Boolean(session.conversationId);
-    const prompt = buildPrompt({ mode, task: opts.task, turn, omittedCount: session.snapshot.omitted, refreshedFiles, adoptedFrom: session.adopted && turn === 1 ? session.repo : null, verifyFeedback: turn > 1 ? session.lastVerify ?? null : null });
+    // Trabajo secuencial: un único turno de agy por repo a la vez (también entre sesiones distintas).
+    if (direct) repoLock = acquireLock(cfg, repoLockName(session.root), `El repo ${session.root} (otro turno de agy, verify o revert)`);
+    const preTree = treeSnapshot(session.root, runDir);
+    const gitBefore = direct ? gitState(session.root) : null;
+    // Cambios hechos por Claude o el usuario desde el turno anterior: se le dicen a Gemini.
+    if (direct && session.lastPostTree && session.lastPostTree !== preTree) {
+      try { refreshedFiles = treeDiffEntries(session.root, session.lastPostTree, preTree).map((e) => e.path); } catch { refreshedFiles = ['(no se pudo calcular)']; }
+    }
+    // La verificación solo vale para el código exacto que se verificó.
+    const verifyFeedback = turn > 1 && session.lastVerify && (!session.lastVerify.tree || session.lastVerify.tree === preTree) ? session.lastVerify : null;
+    const prompt = buildPrompt({
+      mode, task: opts.task, turn, isolation: session.isolation, omittedCount: session.snapshot?.omitted ?? 0, refreshedFiles,
+      adoptedFrom: !direct && session.adopted && turn === 1 ? session.repo : null, verifyFeedback,
+    });
     if (prompt.length > limits.maxPromptChars) throw new BridgeError('prompt_too_long', `Prompt de ${prompt.length} caracteres (máx. ${limits.maxPromptChars}). Pon el contexto extenso en un archivo del repo y referéncialo.`, EXIT.usage);
     const settingsPath = path.join(runDir, 'agy-settings.json');
     writeJsonAtomic(settingsPath, buildAgySettings(cfg, mode, session.ws, cfg.userHome));
@@ -245,7 +323,7 @@ export async function delegate(cfg, opts) {
 
 
     const model = sel.model;
-    const fpBefore = fingerprint(session.repo);
+    const fpBefore = direct ? null : fingerprint(session.repo);
     const cancelFile = path.join(cfg.sessionsDir, `${name}.cancel`);
     fs.rmSync(cancelFile, { force: true });
     const baseGuard = makeGuard({ expectedPermission: profile.settings.toolPermission, expectedConversation: resuming ? session.conversationId : null, ws: session.ws, policy: cfg.models, expectedGroup: sel.group });
@@ -266,17 +344,28 @@ export async function delegate(cfg, opts) {
     // Herramientas que actúan fuera del snapshot (MCP de memoria, navegador, etc.): no rompen el aislamiento
     // del repo, pero pueden sacar datos del workspace. Se señalan siempre.
     const outside = outsideWorkspacePaths(stream.toolCalls, [session.ws]);
-    if (outside.length) warnings.push(`el agente usó rutas fuera del snapshot: ${outside.slice(0, 5).join(', ')}${outside.length > 5 ? '…' : ''}`);
+    if (outside.length) warnings.push(`el agente usó rutas fuera del ${direct ? 'repo' : 'snapshot'}: ${outside.slice(0, 5).join(', ')}${outside.length > 5 ? '…' : ''}`);
     const external = stream.toolCalls.filter((c) => /mcp|engram|mem_|browser|chrome|firebase|url|web/i.test(c.name ?? ''));
     if (external.length) warnings.push(`el agente usó herramientas externas al workspace: ${[...new Set(external.map((c) => c.name))].join(', ')}`);
     if (/engram|ephemeralMessage/i.test(logText)) warnings.push('el log de agy menciona Engram/inyección de hooks: revisa agy.log');
 
-    // ¿Modificó alguien el original durante la ejecución? (detector, no atribuye autoría)
-    const d = diffFingerprints(fpBefore, fingerprint(session.repo));
-    if (d.headChanged || d.changed.length) warnings.push(`el repo original cambió durante la ejecución (${d.changed.slice(0, 6).join(', ')}${d.changed.length > 6 ? '…' : ''}); revisa si fue el agente`);
-
+    let changes;
+    let postTree;
+    if (direct) {
+      // Lo que cambió en el árbol de trabajo durante el turno (Claude no edita mientras tanto).
+      postTree = treeSnapshot(session.root, runDir);
+      changes = treeChanges(session.root, preTree, postTree, runDir);
+      const gitAfter = gitState(session.root);
+      if (gitAfter.head !== gitBefore.head || gitAfter.ref !== gitBefore.ref) warnings.push(`HEAD o la rama cambiaron durante el turno (${gitBefore.ref ?? gitBefore.head} → ${gitAfter.ref ?? gitAfter.head}): revisa git log`);
+      if (gitAfter.index !== gitBefore.index) warnings.push('el índice de git (área de preparación) cambió durante el turno: revisa git status');
+    } else {
+      // ¿Modificó alguien el original durante la ejecución? (detector, no atribuye autoría)
+      const d = diffFingerprints(fpBefore, fingerprint(session.repo));
+      if (d.headChanged || d.changed.length) warnings.push(`el repo original cambió durante la ejecución (${d.changed.slice(0, 6).join(', ')}${d.changed.length > 6 ? '…' : ''}); revisa si fue el agente`);
+      changes = captureTurnChanges(session.ws, `turn ${turn} (${runId})`, runDir);
+      postTree = treeSnapshot(session.root, runDir);
+    }
     const conversationId = result?.conversation_id || log.sentTo[0] || null;
-    const changes = captureTurnChanges(session.ws, `turn ${turn} (${runId})`, runDir);
 
     let status = 'completed';
     let error = null;
@@ -312,6 +401,10 @@ export async function delegate(cfg, opts) {
     const model_ = {
       requested: model, tier: sel.tier, group: sel.group, reason: sel.reason, labels, codeAssistRoute: log.usedCodeAssist,
       familyMatch: fams.some((f) => f?.label === sel.family.label),
+      // Variante (esfuerzo) que el log confirma: "Gemini 4 Neon (High)" ↔ gemini-4-neon-high.
+      variant: [...new Set(labels.map(labelVariant).filter(Boolean))].join(', ') || null,
+      variantMatch: !idVariant(model) || (labels.length > 0 && labels.every((l) => labelVariant(l) === idVariant(model))),
+      actual: [...new Set(labels)].join(', ') || null,
       verified: labels.length > 0 && labels.every(isGeminiLabel) && fams.every((f) => f?.group === sel.group) && log.usedCodeAssist && !log.usedGeminiApi,
     };
     if (!model_.verified && status === 'completed') {
@@ -339,11 +432,12 @@ export async function delegate(cfg, opts) {
 
     const quotaAfter = quotaBefore?.ok ? storeUsage(cfg, queryUsage({ agyCmd: cfg.agyCmd, env, cwd: runDir, model, settingsPath: usageSettings })) : null;
     const delta = quotaAfter?.ok ? quotaDelta(cfg.models, sel.group, quotaBefore, quotaAfter) : null;
-    if (status === 'invalid_output' && quotaAfter?.ok && !quotaCheck(cfg.models, sel.group, quotaAfter).ok) {
+    const qAfter = quotaAfter?.ok ? quotaCheck(cfg.models, sel.group, quotaAfter) : null;
+    if (status === 'invalid_output' && qAfter && !qAfter.ok && !qAfter.unknown) {
       status = 'quota_exhausted'; exitCode = EXIT.quota; error = `salida vacía y cuota agotada en ${cfg.models.groups[sel.group].usageGroup}`;
     }
 
-    if (model_.verified && !model_.familyMatch) warnings.push(`el log muestra ${labels.join(', ')}, distinto de la familia pedida (${sel.family.label})`);
+    if (model_.verified && (!model_.familyMatch || !model_.variantMatch)) warnings.push(`el log confirma ${model_.actual}, distinto del modelo pedido (${model}): el resultado corresponde a ese modelo`);
     if (log.toolPermission && log.toolPermission !== profile.settings.toolPermission && status === 'completed') warnings.push(`permiso efectivo inesperado: ${log.toolPermission}`);
     const sandbox = sandboxEnabled(cfg);
     if (!sandbox) warnings.push(`sandbox no solicitado (config): Auto puede activarlo por su cuenta (documentación de agy), así que el aislamiento real no está garantizado en ningún sentido${log.sandbox ? ' (el log indica que se activó)' : ''}`);
@@ -359,20 +453,24 @@ export async function delegate(cfg, opts) {
     if (opts.model || opts.tier || sel.reason.startsWith('fallback')) Object.assign(session, { model: sel.model, tier: sel.tier, modelReason: sel.reason });
     session.lastRunId = runId;
     session.lastVerify = null; // la verificación anterior ya no describe el código de este turno
+    session.lastPostTree = postTree;
     session.updatedAt = new Date().toISOString();
     saveSession(cfg, session);
 
-    const patch = changes.cumulativePatch;
+    // Modo directo: los cambios ya están en el repo; el parche del turno es para revisarlos (o revertirlos).
+    const patch = direct ? changes.turnPatch : changes.cumulativePatch;
     const run = {
-      runId, session: name, turn, mode, kind: opts.kind ?? session.kind ?? null, repo: session.repo, ws: session.ws, conversationId,
+      runId, session: name, turn, mode, isolation: session.isolation, root: session.root, preTree, postTree,
+      kind: opts.kind ?? session.kind ?? null, repo: session.repo, ws: session.ws, conversationId,
       newConversation: !resuming, status, error, warnings, model: model_, effectivePermission: log.toolPermission, sandbox: { requested: sandbox, effective: log.sandbox },
       wallMs: res.wallMs, exitCode: res.exitCode, abortReason: res.abortReason ?? null,
-      quota: quotaBefore ? { before: quotaBefore, after: quotaAfter, delta, state: quotaState } : null, snapshotOmitted: session.snapshot.omitted,
+      quota: quotaBefore ? { before: quotaBefore, after: quotaAfter, delta, state: quotaState } : null, snapshotOmitted: session.snapshot?.omitted ?? 0,
       agyReported: result ? { status: result.status, finished_reason: result.finished_reason ?? null, duration_seconds: result.duration_seconds ?? null, num_turns: result.num_turns ?? null, usage: result.usage ?? null } : null,
       toolCallCount: stream.toolCalls.length, toolCalls: stream.toolCalls, streamEvents: stream.events, report, reportIssues, verification, verifyCmd: null,
       changes: { files: changes.files, stat: changes.stat, turnPatch: changes.turnPatch, cumulativePatch: patch },
-      patch, applyHint: patch && session.gitPrefix ? `git -C "${session.gitPrefix.top}" apply --3way ${session.gitPrefix.prefix ? `--directory="${session.gitPrefix.prefix.replace(/\/$/, '')}" ` : ''}"${patch}"` : null,
-      stderrTail: excerpt(res.stderr.slice(-2000), 2000), promptChars: prompt.length,
+      patch, applyHint: !direct && patch && session.gitPrefix ? `git -C "${session.gitPrefix.top}" apply --3way ${session.gitPrefix.prefix ? `--directory="${session.gitPrefix.prefix.replace(/\/$/, '')}" ` : ''}"${patch}"` : null,
+      revertHint: direct && patch ? `node "${path.join(ROOT, 'bin', 'agy-bridge.mjs')}" revert ${runId}` : null,
+      stderrTail: excerpt(redact(res.stderr.slice(-2000)), 2000), promptChars: prompt.length,
       detailsCmd: `node "${path.join(ROOT, 'bin', 'agy-bridge.mjs')}" show ${runId} --section findings|changes|commands|uncertainties|next|raw`,
     };
     const compact = renderCompact(run);
@@ -380,7 +478,7 @@ export async function delegate(cfg, opts) {
     writeJsonAtomic(path.join(runDir, 'run.json'), run);
     fs.writeFileSync(path.join(runDir, 'compact.txt'), compact);
     appendLedger(cfg, {
-      type: 'run', runId, session: name, turn, mode, kind: opts.kind ?? session.kind ?? null, model, tier: sel.tier, group: sel.group, modelVerified: model_.verified, modelLabels: labels, quotaDelta: delta,
+      type: 'run', runId, session: name, turn, mode, isolation: session.isolation, kind: opts.kind ?? session.kind ?? null, model, modelActual: model_.verified ? model_.actual : null, tier: sel.tier, group: sel.group, modelVerified: model_.verified, modelLabels: labels, quotaDelta: delta,
       conversationId, newConversation: !resuming, status, verdict: verification?.verdict ?? null,
       findings: verification?.counts.findings ?? 0, corroborated: verification?.counts.corroborated ?? 0,
       changedFiles: changes.files.length, verifyExit: null, wallMs: res.wallMs,
@@ -389,6 +487,7 @@ export async function delegate(cfg, opts) {
     });
     return { exitCode, compact, run };
   } finally {
+    repoLock?.release();
     lock.release();
   }
 }

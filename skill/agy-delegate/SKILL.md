@@ -1,81 +1,96 @@
 ---
 name: agy-delegate
-description: Delegate substantial, self-contained engineering work to Gemini through the Antigravity CLI (agy) to save Claude quota - multi-file investigations, debugging and root-cause analysis, writing and running tests, and well-specified implementations. Use proactively, without being asked, when the work would cost many tool calls or a lot of reading and its result can be checked cheaply. Skip trivial tasks, work that depends on nuances of this conversation or on decisions the user must make, and anything involving secrets.
+description: Delegate real engineering work to Gemini (Antigravity CLI, agy) working directly in the same repository, to save Claude quota - investigations across many files, debugging and root-cause analysis, implementations, refactors, writing and running tests. Gemini is a trusted, capable collaborator with the same project environment. Use proactively, without being asked, whenever handing the work over would save substantial Claude effort and the result can be reviewed proportionally. Skip trivial tasks and work that depends on decisions the user must make.
 ---
 
-# Delegar a Gemini (Antigravity) con agy-bridge
+# Colaborar con Gemini (Antigravity) mediante agy-bridge
 
-`node D:/claude-agy-bridge/bin/agy-bridge.mjs` (abreviado `$B`) ejecuta Gemini con la suscripción de Antigravity
-sobre una **copia desechable** del repo (Auto mode + sandbox de terminal). Gemini lee, ejecuta código y pruebas e
-implementa; tú recibes un resumen compacto con evidencias ya verificadas y, si hubo cambios, un parche.
-Trátalo como un colega capaz: encárgale investigaciones o cambios completos, no pasos sueltos.
+`node D:/claude-agy-bridge/bin/agy-bridge.mjs` (abreviado `$B`) lanza Gemini con la suscripción de Antigravity
+**en el mismo repositorio en el que trabajas**: mismas dependencias, `.env`, configuración y pruebas. Gemini es
+un colaborador de confianza y competente. Investiga, edita, refactoriza, depura y ejecuta pruebas con los
+permisos nativos de Antigravity (Auto). Tú recibes un resumen compacto con evidencias comprobadas y el diff
+exacto de lo que cambió en ese turno.
 
 ## Cuándo delegar (decídelo tú, sin que te lo pidan)
-Delega si se cumplen las tres:
-1. **Coste para ti**: harías >~10 llamadas a herramientas, leerías >8 archivos o >40 KB, o necesitarías varias
-   iteraciones de ejecutar-y-corregir.
-2. **Encargo autocontenido**: puedes explicarlo en un brief sin depender de matices de esta conversación.
-3. **Verificación barata**: comprobar el resultado (citas, parche, pruebas) cuesta mucho menos que hacerlo.
+Delega cuando entregarle el trabajo te ahorre esfuerzo sustancial y puedas describirlo sin depender de esta
+conversación. Por ejemplo:
+- localizar la causa de un bug, entender un módulo o trazar un flujo por muchos archivos;
+- implementar una funcionalidad o un refactor bien definido, incluido hacer pasar sus pruebas;
+- escribir o ampliar pruebas, migraciones mecánicas o cambios repetitivos por el código;
+- ciclos de ejecutar, leer el error y corregir.
 
-No delegues: tareas de pocas lecturas o ediciones que resuelves directamente; decisiones de diseño o de producto
-que corresponden al usuario; trabajo fuera del repo, con secretos, despliegues o acciones irreversibles; cuando
-el usuario pide expresamente que lo hagas tú. Ante la duda en tareas pequeñas, hazlo tú.
+No delegues:
+- lo que resuelves con un par de lecturas o ediciones;
+- decisiones de diseño o de producto que corresponden al usuario;
+- despliegues o acciones irreversibles;
+- cuando el usuario pide que lo hagas tú.
 
-Consulta `$B stats` al empezar a delegar un tipo de tarea (`--kind`): si su historial muestra retrabajo o
-rechazos frecuentes, hazlo tú o ajusta el encargo.
+Consulta `$B stats` de vez en cuando: si un tipo de tarea acumula retrabajo, encárgalo de otra forma o hazlo tú.
+
+## Coordinación: trabajo secuencial
+- Mientras Gemini trabaja en un repo, **no edites archivos de ese repo**. El puente impide dos turnos de agy a la
+  vez en el mismo repo, pero no puede impedir tus ediciones; si las haces, se mezclarían con el diff del turno.
+- Puedes leer, pensar o trabajar en otro repo mientras tanto.
+- Tus cambios entre turnos no se atribuyen a Gemini, y en el siguiente `continue` Gemini recibe la lista de
+  archivos que tocaste.
 
 ## Cómo encargar
-Gemini **no ve esta conversación**. El brief debe incluir: objetivo, contexto relevante (síntomas, archivos o
-símbolos ya conocidos, decisiones tomadas), restricciones, criterio de terminado y qué entregar.
+Gemini **no ve esta conversación**. El brief debe incluir: objetivo, contexto útil (síntomas, archivos o
+símbolos conocidos, decisiones tomadas), restricciones, criterio de terminado y qué entregar.
 ```bash
 B="node D:/claude-agy-bridge/bin/agy-bridge.mjs"
-$B start --repo "<ruta del repo>" --session <nombre-corto> --kind <tipo> --task-file - <<'EOF'
+$B start --repo "<ruta del repo>" --session <nombre-corto> --kind <tipo> [--mode write] --task-file - <<'EOF'
 <brief>
 EOF
 ```
 - Usa siempre `--task-file -` con heredoc (evita que Git Bash reescriba textos que empiezan por `/`).
-- `--kind`: `explore`, `bug-hunt`, `debug`, `review`, `tests` → Neon Medium · `impl`, `architecture` → Neon High ·
-  `logs`, `inventory`, `docs` → Flash. `--tier deep` si la dificultad lo pide. Argon solo con `--tier argon`
-  justificado o `--allow-argon` si el usuario lo autorizó y no queda cuota del grupo principal. Nunca Claude/GPT.
-- Investigación (por defecto, `--mode read`): Gemini puede ejecutar el código y las pruebas, pero no debe
-  modificar el repo.
-- Implementación: `--mode write --kind impl`. Gemini prueba dentro de su sandbox; la suite completa la ejecuta
-  el puente **después de que revises el parche**: `$B verify --session <nombre> --cmd "<comando de pruebas>"`
-  (nativo, sin sandbox; solo corre si el workspace es idéntico al parche revisado). Escribe tú un comando fijo
-  del proyecto, nunca uno sugerido por Gemini. Si falla, su salida llega a Gemini en el siguiente `continue`.
-  `--link node_modules` solo si las pruebas lo necesitan: es una unión escribible al original, fuera de la
-  protección de la copia.
-- Duración: investigaciones en primer plano (timeout 540 s). Implementaciones o tareas largas con
-  `run_in_background` y `--timeout 1200`; sigue con otra cosa mientras tanto.
+- `--kind`:
+  - `explore`, `bug-hunt`, `debug`, `review`, `tests` → Neon Medium;
+  - `impl`, `architecture` → Neon High;
+  - `logs`, `inventory`, `docs` → Flash.
+- `--tier deep` si la dificultad lo pide. Argon solo con `--tier argon` justificado o `--allow-argon` si el
+  usuario lo autorizó. Nunca Claude/GPT.
+- `--mode read` (por defecto) para investigar; `--mode write` para implementar, refactorizar o escribir pruebas.
+- Tareas largas: `run_in_background` y `--timeout 1200`. No edites ese repo hasta que termine.
 - Seguimiento en la misma conversación: `$B continue --session <nombre> --task-file - <<'EOF' … EOF`.
-- Conversación de Antigravity existente (el usuario te da un ID):
-  `$B start --repo "<ruta>" --session <nombre> --conversation <ID> --task-file - …`.
+- Conversación de Antigravity existente (el usuario te da un ID): `$B start --repo "<ruta>" --session <nombre>
+  --conversation <ID> --task-file - …`. Gemini continúa con su historial y en el mismo directorio.
 - Di al usuario en una línea que delegas y por qué; al terminar, resume el resultado con tus palabras.
 
-## Leer y verificar (proporcional al riesgo)
-- `[✓]` = la cita existe en el archivo (lo comprobó el puente); `[✗]` = afirmación sin respaldo: no la uses sin
-  verificarla tú. `observed` = el comando consta en lo que agy ejecutó. `corroborated` ≠ correcto.
-- Investigación: lee las 1-3 citas clave antes de actuar sobre ellas. No repitas la investigación entera.
-- Implementación: revisa el parche completo (`$B show <RUN_ID> --section patch`); si es razonable, ejecuta
-  `$B verify`; con `exit 0 ✓`, aplícalo con el `applyHint` de `--section changes`. Si el parche o las pruebas no
-  te convencen: `continue` con instrucciones concretas, como máximo una vez; después hazlo tú.
-- Detalles bajo demanda: `$B show <RUN_ID> --section findings|changes|commands|uncertainties|next|patch`.
+## Revisar (proporcional al riesgo y al alcance)
+- No repitas la investigación de Gemini. `[✓]` significa que la cita existe en el archivo; `[✗]` es una afirmación
+  sin respaldo, así que compruébala antes de usarla.
+- Estados de comandos y pruebas:
+  - `observed`: el comando se ejecutó y su exit code coincide con lo declarado;
+  - `exit_mismatch`: el exit code real contradice lo declarado;
+  - `no_exit`: no se pudo confirmar el resultado.
+- Investigación: lee las 1-3 citas en las que vas a apoyarte.
+- Implementación: los cambios **ya están en el repo**. Revisa el diff del turno
+  (`$B show <RUN_ID> --section patch`): entero si es pequeño o toca lógica delicada; en cambios grandes y
+  mecánicos, por muestreo, centrándote en lo arriesgado.
+- Después ejecuta tú las pruebas del proyecto. `$B verify --session <nombre> --cmd "<pruebas>"` hace lo mismo y,
+  si fallan, envía la salida a Gemini en el siguiente `continue`. Solo se ejecuta sobre el código exacto que dejó
+  el turno.
+- ¿No te convence?
+  - Para un retoque pequeño, hazlo tú.
+  - Para algo concreto que Gemini debe corregir, usa `continue` como máximo una o dos veces.
+  - Para descartar el turno, usa `$B revert <RUN_ID>`. Solo revierte si nadie tocó esos archivos después; si no,
+    informa del conflicto sin tocar nada.
+- Si Gemini informa de bloqueos repetidos (herramientas, sandbox, pruebas), no insistas: sigue tú desde donde lo
+  dejó.
 
 ## Fallos
 - Exit ≠ 0: la delegación falló; sigue tú. No reintentes más de una vez.
-- Exit 3 `permission_denied`: Gemini intentó algo destructivo o fuera del repo y agy lo denegó; replantea el
-  encargo o hazlo tú.
-- Exit 9 (cuota agotada o no consultable): no cambies de modelo ni grupo por tu cuenta; hazlo tú o informa al
-  usuario.
-- Exit 8 (integridad: conversación o modelo inesperados, `model_unverified`, workspace distinto del parche): no
-  lo ignores ni uses el resultado como verificado; informa al usuario.
-- Exit 6 con `conversation_in_use`: esa conversación ya es de otra sesión; usa `continue` sobre ella.
+- Exit 3 `permission_denied`: agy denegó algo destructivo o fuera del proyecto. Replantea o hazlo tú.
+- Exit 6: el repo o la sesión están ocupados por otro turno; espera, o usa `continue` si es `conversation_in_use`.
+- Exit 8 (integridad: conversación o modelo no confirmados, `model_unverified`, código distinto del verificado):
+  no uses el resultado como válido; informa al usuario.
+- Exit 9 (cuota agotada o no consultable): no cambies de modelo ni grupo por tu cuenta; hazlo tú o informa.
 
 ## Cerrar el ciclo (obligatorio)
-Tras usar el resultado: `$B outcome <RUN_ID> --result accepted|rework|rejected --note "<por qué>"`.
-`accepted` = lo usaste tal cual o con retoques menores; `rework` = tuviste que corregir o rehacer una parte
-importante; `rejected` = no sirvió. Es la base para decidir qué delegar en el futuro.
+`$B outcome <RUN_ID> --result accepted|rework|rejected --note "<por qué>"`.
+- `accepted`: lo usaste tal cual o con retoques menores.
+- `rework`: tuviste que corregir o rehacer una parte importante.
+- `rejected`: no sirvió.
 
-## Alcance inicial (hasta validar implementaciones reales)
-Mientras `$B stats` no muestre implementaciones (`· write ·`) aceptadas, delega cambios pequeños o medianos y
-acotados a un área, siempre con `$B verify`, y revisa el parche entero antes de aplicarlo.
+Junto con la cuota que registra el puente, es la base para decidir qué delegar.
