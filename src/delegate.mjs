@@ -1,0 +1,329 @@
+// Un turno de delegación: start (conversación nueva, o adoptada por ID con --conversation) o continue.
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { sanitizedEnv, ROOT } from './config.mjs';
+import { buildAgySettings, outsideWorkspacePaths, sandboxEnabled, agyFlags } from './permissions.mjs';
+import { runAgy, parseAgyLog, parseStream, isGeminiLabel, excerpt } from './agy.mjs';
+import { createSnapshot, fingerprint, diffFingerprints, captureTurnChanges, gitPrefix, BRIDGE_DIR } from './snapshot.mjs';
+import { buildPrompt, extractReport, verifyReport, renderCompact } from './report.mjs';
+import { selectModel, labelFamily, queryUsage, quotaCheck, quotaDelta, QUOTA_ERROR_RE } from './models.mjs';
+import {
+  BridgeError, EXIT, UUID_RE, checkName, loadSession, saveSession, acquireLock, newRunId, appendLedger, writeJsonAtomic,
+} from './store.mjs';
+
+function makeGuard({ expectedPermission, expectedConversation, ws, policy, expectedGroup }) {
+  return (text) => {
+    const p = parseAgyLog(text);
+    if (p.toolPermission && p.toolPermission !== expectedPermission) return `permission_mismatch:${p.toolPermission}`;
+    if (p.modelLabels.some((l) => !isGeminiLabel(l))) return `non_gemini_model:${p.modelLabels.join('|')}`;
+    // Un Gemini de OTRO grupo de cuota (p. ej. Argon cuando se pidió el grupo principal) también se corta.
+    const foreign = p.modelLabels.filter((l) => labelFamily(policy, l)?.group !== expectedGroup);
+    if (foreign.length) return `model_group_mismatch:${foreign.join('|')}`;
+    if (p.usedGeminiApi) return 'api_billing_route';
+    if (p.workspaceDirs && !p.workspaceDirs.join(' ').toLowerCase().includes(ws.toLowerCase())) return 'workspace_mismatch';
+    if (expectedConversation) {
+      if (p.conversationNotFound) return 'conversation_not_found';
+      if (p.requestedConversation && p.requestedConversation !== expectedConversation) return 'conversation_mismatch';
+      if (p.sentTo.some((id) => id !== expectedConversation)) return 'conversation_mismatch';
+    }
+    return null;
+  };
+}
+
+// /usage tarda ~5 s. La consulta posterior de cada ejecución se guarda y sirve de consulta previa de la
+// siguiente si es reciente: el delta sigue siendo el consumo entre ambas (más cualquier otro uso de la cuenta).
+function usageCached(cfg, fetch) {
+  const file = path.join(cfg.stateDir, 'usage-cache.json');
+  const ttl = (cfg.models.quota.cacheSec ?? 600) * 1000;
+  try {
+    const c = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (c.ok && Date.now() - Date.parse(c.at) < ttl) return { ...c, cached: true };
+  } catch { /* sin caché */ }
+  return storeUsage(cfg, fetch());
+}
+export function storeUsage(cfg, u) {
+  if (u?.ok) writeJsonAtomic(path.join(cfg.stateDir, 'usage-cache.json'), u);
+  return u;
+}
+
+function runVerify(command, ws, timeoutSec, env, runDir) {
+  const started = performance.now();
+  const r = spawnSync(command, { cwd: ws, shell: true, encoding: 'utf8', timeout: timeoutSec * 1000, env, windowsHide: true, maxBuffer: 64 * 1024 * 1024 });
+  const output = `${r.stdout ?? ''}${r.stderr ?? ''}`;
+  fs.writeFileSync(path.join(runDir, 'verify.log'), output);
+  return {
+    command, exitCode: r.error ? null : r.status, timedOut: r.error?.code === 'ETIMEDOUT',
+    wallMs: Math.round(performance.now() - started), tail: excerpt(output.slice(-1500), 1500),
+  };
+}
+
+/** opts: { action:'start'|'continue', session, repo, task, mode, model, tier, allowArgon, timeoutSec, verify, verifyTimeoutSec, kind, refresh, allowStale, excludes, links, forceTurn, onCancelHook } */
+export async function delegate(cfg, opts) {
+  const runId = newRunId();
+  const name = checkName(opts.session || `s-${runId.slice(1)}`);
+  const existing = loadSession(cfg, name);
+  if (opts.action === 'start' && existing) throw new BridgeError('session_exists', `La sesión "${name}" ya existe (conv ${existing.conversationId ?? '?'}). Usa "continue" o elige otro nombre.`, EXIT.usage);
+  if (opts.action === 'continue' && !existing) throw new BridgeError('session_missing', `No existe la sesión "${name}". No se crea una nueva automáticamente: usa "start".`, EXIT.usage);
+  if (!opts.task?.trim()) throw new BridgeError('no_task', 'Falta la tarea (--task o --task-file).', EXIT.usage);
+
+  const lock = acquireLock(cfg, name);
+  const warnings = [...lock.warnings];
+  const runDir = path.join(cfg.runsDir, runId);
+  fs.mkdirSync(runDir, { recursive: true });
+  let session = existing;
+  try {
+    const mode = existing?.mode ?? opts.mode ?? 'read';
+    if (!['read', 'write'].includes(mode)) throw new BridgeError('bad_mode', `Modo inválido: ${mode}`, EXIT.usage);
+    if (existing && opts.mode && opts.mode !== existing.mode) throw new BridgeError('mode_change', `La sesión es de modo ${existing.mode}; no se puede cambiar a ${opts.mode}.`, EXIT.usage);
+    // En continue se mantiene el modelo de la sesión salvo --model/--tier explícitos.
+    let sel = existing && !opts.model && !opts.tier
+      ? { ...selectModel(cfg.models, { model: existing.model }), tier: existing.tier ?? null, reason: `modelo de la sesión (${existing.modelReason ?? existing.model})` }
+      : selectModel(cfg.models, { mode, kind: opts.kind ?? existing?.kind, tier: opts.tier, model: opts.model });
+    const limits = cfg.limits;
+    const timeoutSec = opts.timeoutSec ?? limits.timeoutSec;
+    let refreshedFiles = null;
+    const profile = cfg.profiles[mode];
+    const { env, removed } = sanitizedEnv();
+    if (removed.some((k) => /GEMINI|GOOGLE|AGY_ADC/i.test(k))) warnings.push(`variables de facturación por API eliminadas del entorno: ${removed.filter((k) => /GEMINI|GOOGLE|AGY_ADC/i.test(k)).join(', ')}`);
+    const usageSettings = path.join(runDir, 'usage-settings.json');
+    writeJsonAtomic(usageSettings, profile.settings);
+    let quotaBefore = null;
+    let quotaState = null;
+    // Se llama antes de crear el snapshot o lanzar agy: un bloqueo por cuota no deja sesiones a medias.
+    const checkQuota = () => {
+      // Cuota: "/usage" no gasta tokens. Bajo umbral se bloquea; solo se cambia de grupo si el usuario
+      // lo autorizó (--allow-argon) y la política declara esa alternativa. Nunca en silencio.
+      if (cfg.models.quota.check) {
+        quotaBefore = usageCached(cfg, () => queryUsage({ agyCmd: cfg.agyCmd, env, cwd: runDir, model: sel.model, settingsPath: usageSettings }));
+        if (!quotaBefore.ok) warnings.push(`cuota no consultable (${quotaBefore.error}); se continúa sin control de cuota`);
+        else {
+          quotaState = quotaCheck(cfg.models, sel.group, quotaBefore);
+          warnings.push(...quotaState.warnings);
+          if (!quotaState.ok) {
+            const alt = cfg.models.fallback[sel.group];
+            const altSel = alt && opts.allowArgon ? selectModel(cfg.models, { tier: alt }) : null;
+            const altState = altSel ? quotaCheck(cfg.models, altSel.group, quotaBefore) : null;
+            if (!altState?.ok) {
+              const hint = alt && !opts.allowArgon ? ` Alternativa posible: --allow-argon (${cfg.models.tiers[alt]?.model}, cuota semanal propia).` : '';
+              throw new BridgeError('quota_low', `Cuota insuficiente en ${cfg.models.groups[sel.group].usageGroup}: ${quotaState.blocked.join('; ')}.${altState ? ` La alternativa tampoco tiene cuota: ${altState.blocked.join('; ')}.` : hint} No se cambia de grupo automáticamente.`, EXIT.quota);
+            }
+            warnings.push(`cambio de grupo AUTORIZADO (--allow-argon): ${sel.model} bloqueado (${quotaState.blocked.join('; ')}) → ${altSel.model}`);
+            sel = { ...altSel, reason: `fallback autorizado → ${altSel.reason}` };
+            quotaState = altState;
+            warnings.push(...altState.warnings);
+          }
+        }
+      }
+    };
+
+    if (!existing) {
+      const repo = path.resolve(opts.repo ?? '');
+      if (!opts.repo || !fs.statSync(repo, { throwIfNoEntry: false })?.isDirectory()) throw new BridgeError('bad_repo', `--repo no es un directorio: ${opts.repo}`, EXIT.usage);
+      if (repo.toLowerCase().startsWith(cfg.stateDir.toLowerCase())) throw new BridgeError('bad_repo', 'El repo no puede estar dentro del estado del bridge.', EXIT.usage);
+      // Adoptar una conversación existente de agy (p. ej. creada en tu Antigravity habitual): se reanuda
+      // tal cual, pero trabajando sobre el snapshot del repo indicado.
+      if (opts.conversation) {
+        if (!UUID_RE.test(opts.conversation)) throw new BridgeError('usage', `--conversation debe ser un UUID: ${opts.conversation}`, EXIT.usage);
+        if (!fs.existsSync(path.join(cfg.agyHome, 'conversations', `${opts.conversation}.db`))) throw new BridgeError('conversation_missing', `La conversación ${opts.conversation} no existe en agy (${cfg.agyHome}).`, EXIT.integrity);
+      }
+      checkQuota();
+      const ws = path.join(cfg.workspacesDir, name);
+      const fp = fingerprint(repo);
+      const snap = createSnapshot(repo, ws, { limits, excludes: opts.excludes ?? [], links: opts.links ?? [] });
+      fs.writeFileSync(path.join(ws, BRIDGE_DIR, 'omitted.txt'), snap.skipped.map((s) => `${s.reason}\t${s.path}`).join('\n'));
+      session = {
+        name, mode, model: sel.model, tier: sel.tier, kind: opts.kind ?? null, modelReason: sel.reason, repo, ws, gitPrefix: gitPrefix(repo), conversationId: opts.conversation ?? null, adopted: Boolean(opts.conversation), turns: 0, createdAt: new Date().toISOString(),
+        sourceFingerprint: fp.hash, sourceHead: fp.head, snapshot: { copied: snap.copied, bytes: snap.bytes, omitted: snap.skipped.length }, links: opts.links ?? [], excludes: opts.excludes ?? [],
+      };
+      writeJsonAtomic(path.join(cfg.sessionsDir, `${name}.fingerprint.json`), fp.entries);
+      saveSession(cfg, session);
+    } else {
+      // Continuar exactamente la conversación registrada; nunca sustituirla en silencio.
+      if (!session.conversationId || !UUID_RE.test(session.conversationId)) throw new BridgeError('conversation_missing', `La sesión "${name}" no tiene un ID de conversación válido (¿falló su primer turno?). Inicia una sesión nueva.`, EXIT.integrity);
+      if (!fs.existsSync(path.join(cfg.agyHome, 'conversations', `${session.conversationId}.db`))) throw new BridgeError('conversation_missing', `La conversación ${session.conversationId} ya no existe en agy. No se creará otra en su lugar.`, EXIT.integrity);
+      if (!fs.existsSync(path.join(session.ws, '.git'))) throw new BridgeError('workspace_missing', `Falta el snapshot de la sesión: ${session.ws}`, EXIT.integrity);
+      if (session.turns >= limits.maxTurnsPerSession && !opts.forceTurn) throw new BridgeError('turn_limit', `La sesión alcanzó ${session.turns} turnos (tope ${limits.maxTurnsPerSession}). Evalúa si conviene seguir; usa --force-turn para continuar.`, EXIT.usage);
+      if ((session.badStreak ?? 0) >= limits.maxConsecutiveBad && !opts.forceTurn) throw new BridgeError('rework_loop', `Los últimos ${session.badStreak} turnos fallaron o no tuvieron respaldo verificable. Repetir rara vez lo arregla: replantea la tarea, hazla tú o usa --force-turn.`, EXIT.usage);
+      if (session.turns + 1 >= limits.warnTurnsFrom) warnings.push(`turno ${session.turns + 1}: el historial encarece cada turno; considera una sesión nueva con un resumen`);
+      if (!fs.existsSync(session.repo)) throw new BridgeError('bad_repo', `El repo original ya no existe: ${session.repo}`, EXIT.integrity);
+      checkQuota();
+      const now = fingerprint(session.repo);
+      if (now.hash !== session.sourceFingerprint) {
+        const prevEntries = JSON.parse(fs.readFileSync(path.join(cfg.sessionsDir, `${name}.fingerprint.json`), 'utf8'));
+        const d = diffFingerprints({ head: session.sourceHead, entries: prevEntries }, now);
+        const desc = `${d.headChanged ? 'HEAD cambió; ' : ''}${d.changed.length} archivo(s): ${d.changed.slice(0, 8).join(', ')}${d.changed.length > 8 ? '…' : ''}`;
+        if (opts.refresh) {
+          if (session.mode === 'write') throw new BridgeError('refresh_write', 'No se puede refrescar una sesión de escritura (perdería sus cambios). Inicia una sesión nueva.', EXIT.usage);
+          createSnapshot(session.repo, session.ws, { limits, excludes: session.excludes, links: session.links });
+          refreshedFiles = d.changed;
+          session.sourceFingerprint = now.hash;
+          session.sourceHead = now.head;
+          writeJsonAtomic(path.join(cfg.sessionsDir, `${name}.fingerprint.json`), now.entries);
+          warnings.push(`snapshot refrescado (${desc})`);
+        } else if (opts.allowStale) {
+          warnings.push(`snapshot obsoleto respecto al original (${desc})`);
+        } else {
+          throw new BridgeError('stale_session', `El repo original cambió desde que se creó el snapshot (${desc}). Usa --refresh (solo lectura), --allow-stale o una sesión nueva.`, EXIT.integrity);
+        }
+      }
+    }
+
+    const turn = session.turns + 1;
+    // Reanudar = la sesión ya tiene conversación (continue, o start adoptando un ID).
+    const resuming = Boolean(session.conversationId);
+    const prompt = buildPrompt({ mode, task: opts.task, turn, omittedCount: session.snapshot.omitted, refreshedFiles, adoptedFrom: session.adopted && turn === 1 ? session.repo : null, verifyFeedback: turn > 1 ? session.lastVerify ?? null : null });
+    if (prompt.length > limits.maxPromptChars) throw new BridgeError('prompt_too_long', `Prompt de ${prompt.length} caracteres (máx. ${limits.maxPromptChars}). Pon el contexto extenso en un archivo del repo y referéncialo.`, EXIT.usage);
+    const settingsPath = path.join(runDir, 'agy-settings.json');
+    writeJsonAtomic(settingsPath, buildAgySettings(cfg, mode, session.ws, cfg.userHome));
+    fs.writeFileSync(path.join(runDir, 'prompt.txt'), prompt);
+    const logPath = path.join(runDir, 'agy.log');
+    const args = [
+      '--print', prompt, '--output-format', 'stream-json', '--json-schema', cfg.schemaPath,
+      '--model', sel.model, '--settings', settingsPath, '--log-file', logPath,
+      '--print-timeout', `${Math.max(10, timeoutSec - 15)}s`, ...agyFlags(cfg, mode),
+    ];
+    if (resuming) args.push('--conversation', session.conversationId);
+
+
+    const model = sel.model;
+    const fpBefore = fingerprint(session.repo);
+    const cancelFile = path.join(cfg.sessionsDir, `${name}.cancel`);
+    fs.rmSync(cancelFile, { force: true });
+    const baseGuard = makeGuard({ expectedPermission: profile.settings.toolPermission, expectedConversation: resuming ? session.conversationId : null, ws: session.ws, policy: cfg.models, expectedGroup: sel.group });
+
+    const res = await runAgy({
+      cmd: cfg.agyCmd, args, cwd: session.ws, env, timeoutMs: timeoutSec * 1000, logFile: logPath,
+      streamFile: path.join(runDir, 'stream.jsonl'),
+      guard: (text) => (fs.existsSync(cancelFile) ? 'cancelled' : baseGuard(text)),
+      onSpawn: (pid, abort) => { lock.setAgyPid(pid); opts.onCancelHook?.(() => abort('cancelled')); },
+    });
+
+    if (fs.existsSync(cancelFile)) { res.abortReason = 'cancelled'; fs.rmSync(cancelFile, { force: true }); }
+    let logText = '';
+    try { logText = fs.readFileSync(logPath, 'utf8'); } catch { warnings.push('agy no escribió su log: no se pudo verificar modelo/permisos/conversación'); }
+    const log = parseAgyLog(logText);
+    const stream = parseStream(res.stdout);
+    const result = stream.result;
+    // Herramientas que actúan fuera del snapshot (MCP de memoria, navegador, etc.): no rompen el aislamiento
+    // del repo, pero pueden sacar datos del workspace. Se señalan siempre.
+    const outside = outsideWorkspacePaths(stream.toolCalls, [session.ws]);
+    if (outside.length) warnings.push(`el agente usó rutas fuera del snapshot: ${outside.slice(0, 5).join(', ')}${outside.length > 5 ? '…' : ''}`);
+    const external = stream.toolCalls.filter((c) => /mcp|engram|mem_|browser|chrome|firebase|url|web/i.test(c.name ?? ''));
+    if (external.length) warnings.push(`el agente usó herramientas externas al workspace: ${[...new Set(external.map((c) => c.name))].join(', ')}`);
+    if (/engram|ephemeralMessage/i.test(logText)) warnings.push('el log de agy menciona Engram/inyección de hooks: revisa agy.log');
+
+    // ¿Modificó alguien el original durante la ejecución? (detector, no atribuye autoría)
+    const d = diffFingerprints(fpBefore, fingerprint(session.repo));
+    if (d.headChanged || d.changed.length) warnings.push(`el repo original cambió durante la ejecución (${d.changed.slice(0, 6).join(', ')}${d.changed.length > 6 ? '…' : ''}); revisa si fue el agente`);
+
+    const conversationId = result?.conversation_id || log.sentTo[0] || null;
+    const changes = captureTurnChanges(session.ws, `turn ${turn} (${runId})`, runDir);
+
+    let status = 'completed';
+    let error = null;
+    let exitCode = EXIT.ok;
+    const stderrErr = (res.stderr.match(/AGY_ERROR:.*$/m) || [])[0];
+    if (res.abortReason) {
+      const r = res.abortReason;
+      if (r === 'timeout') { status = 'timeout'; exitCode = EXIT.timeout; error = `sin respuesta en ${timeoutSec}s; proceso terminado`; }
+      else if (r === 'cancelled') { status = 'cancelled'; exitCode = EXIT.cancelled; error = 'cancelado por el usuario'; }
+      else if (r === 'spawn_error') { status = 'agy_error'; exitCode = EXIT.agy; error = `no se pudo ejecutar agy: ${res.spawnError}`; }
+      else { status = 'integrity_error'; exitCode = EXIT.integrity; error = `abortado por control de integridad: ${r}`; }
+    } else if (res.exitCode !== 0) {
+      status = res.exitCode === 3 && /timeout/i.test(res.stderr) ? 'timeout' : QUOTA_ERROR_RE.test(res.stderr) ? 'quota_exhausted' : 'agy_error';
+      exitCode = { timeout: EXIT.timeout, quota_exhausted: EXIT.quota }[status] ?? EXIT.agy;
+      error = `agy salió con código ${res.exitCode}${stderrErr ? `: ${excerpt(stderrErr, 400)}` : ''}`;
+    } else if (!result) {
+      status = 'invalid_output'; exitCode = EXIT.invalid; error = 'agy no devolvió un evento de resultado (ver stderr; una causa conocida es la cuota agotada)';
+    } else if (result.status && result.status !== 'SUCCESS') {
+      const quota = QUOTA_ERROR_RE.test(`${result.status} ${result.error ?? ''} ${typeof result.response === 'string' ? result.response.slice(0, 500) : ''}`);
+      status = quota ? 'quota_exhausted' : 'agy_error'; exitCode = quota ? EXIT.quota : EXIT.agy; error = `agy status=${result.status}`;
+    } else if (result.finished_reason) {
+      status = result.finished_reason === 'print_timeout' ? 'timeout' : 'agy_error';
+      exitCode = status === 'timeout' ? EXIT.timeout : EXIT.agy; error = `turno incompleto: ${result.finished_reason}`;
+    }
+    if (resuming && conversationId && conversationId !== session.conversationId && status === 'completed') {
+      status = 'integrity_error'; exitCode = EXIT.integrity; error = `agy respondió desde otra conversación (${conversationId})`;
+    }
+
+    let report = null;
+    let reportIssues = [];
+    let verification = null;
+    let verifyCmd = null;
+    if (result && status !== 'integrity_error') {
+      ({ report, issues: reportIssues } = extractReport(result));
+      const denied = Array.isArray(result.denied_actions) ? result.denied_actions.map((d) => d.display_name ?? d.action ?? '?') : [];
+      if (!report && status === 'completed' && denied.length) {
+        // Observado en real: en headless, una acción que exige aprobación se deniega y el turno acaba sin respuesta.
+        status = 'permission_denied'; exitCode = EXIT.agy;
+        error = `agy denegó ${denied.join(', ')} (headless no puede pedir aprobación) y terminó el turno sin informe`;
+      } else if (!report && status === 'completed') { status = 'invalid_output'; exitCode = EXIT.invalid; error = `informe estructurado inválido (${reportIssues.join(', ')})`; }
+      else if (denied.length) warnings.push(`agy denegó: ${denied.join(', ')}`);
+    }
+    if (report) {
+      if (opts.verify && status === 'completed') verifyCmd = runVerify(opts.verify, session.ws, opts.verifyTimeoutSec ?? 300, env, runDir);
+      verification = verifyReport({ report, ws: session.ws, mode, actualChanges: changes, toolCalls: stream.toolCalls, verifyCmd });
+      if (reportIssues.length) warnings.push(`informe con defectos de esquema: ${reportIssues.join(', ')}`);
+    }
+
+    const quotaAfter = quotaBefore?.ok ? storeUsage(cfg, queryUsage({ agyCmd: cfg.agyCmd, env, cwd: runDir, model, settingsPath: usageSettings })) : null;
+    const delta = quotaAfter?.ok ? quotaDelta(cfg.models, sel.group, quotaBefore, quotaAfter) : null;
+    if (status === 'invalid_output' && quotaAfter?.ok && !quotaCheck(cfg.models, sel.group, quotaAfter).ok) {
+      status = 'quota_exhausted'; exitCode = EXIT.quota; error = `salida vacía y cuota agotada en ${cfg.models.groups[sel.group].usageGroup}`;
+    }
+
+    const labels = log.modelLabels;
+    const fams = labels.map((l) => labelFamily(cfg.models, l));
+    const model_ = {
+      requested: model, tier: sel.tier, group: sel.group, reason: sel.reason, labels, codeAssistRoute: log.usedCodeAssist,
+      familyMatch: fams.some((f) => f?.label === sel.family.label),
+      verified: labels.length > 0 && labels.every(isGeminiLabel) && fams.every((f) => f?.group === sel.group) && log.usedCodeAssist && !log.usedGeminiApi,
+    };
+    if (!model_.verified && status === 'completed') warnings.push('no se pudo verificar en el log que se usó Gemini del grupo esperado vía suscripción');
+    if (model_.verified && !model_.familyMatch) warnings.push(`el log muestra ${labels.join(', ')}, distinto de la familia pedida (${sel.family.label})`);
+    if (log.toolPermission && log.toolPermission !== profile.settings.toolPermission && status === 'completed') warnings.push(`permiso efectivo inesperado: ${log.toolPermission}`);
+    const sandbox = sandboxEnabled(cfg);
+    if (!sandbox) warnings.push(`sandbox desactivado (config): los comandos de Gemini corren sin aislamiento de proceso${session.links?.length ? `; --link ${session.links.join(', ')} es escribible y apunta al original` : ''}`);
+    else if (logText && !log.sandbox && status === 'completed') warnings.push('se pidió sandbox pero el log de agy no confirma que se activara');
+
+    // Persistir la conversación aunque el turno falle, para poder retomarla explícitamente.
+    if (!resuming && conversationId && UUID_RE.test(conversationId)) session.conversationId = conversationId;
+    session.turns = turn;
+    session.badStreak = (status !== 'completed' || verification?.verdict === 'unsupported') ? (session.badStreak ?? 0) + 1 : 0;
+    if (opts.model || opts.tier || sel.reason.startsWith('fallback')) Object.assign(session, { model: sel.model, tier: sel.tier, modelReason: sel.reason });
+    session.lastRunId = runId;
+    if (verifyCmd) session.lastVerify = { command: verifyCmd.command, exitCode: verifyCmd.exitCode, tail: excerpt(verifyCmd.tail, 1200) };
+    session.updatedAt = new Date().toISOString();
+    saveSession(cfg, session);
+
+    const patch = changes.cumulativePatch;
+    const run = {
+      runId, session: name, turn, mode, kind: opts.kind ?? session.kind ?? null, repo: session.repo, ws: session.ws, conversationId,
+      newConversation: !resuming, status, error, warnings, model: model_, effectivePermission: log.toolPermission, sandbox: { requested: sandbox, effective: log.sandbox },
+      wallMs: res.wallMs, exitCode: res.exitCode, abortReason: res.abortReason ?? null,
+      quota: quotaBefore ? { before: quotaBefore, after: quotaAfter, delta, state: quotaState } : null, snapshotOmitted: session.snapshot.omitted,
+      agyReported: result ? { status: result.status, finished_reason: result.finished_reason ?? null, duration_seconds: result.duration_seconds ?? null, num_turns: result.num_turns ?? null, usage: result.usage ?? null } : null,
+      toolCallCount: stream.toolCalls.length, toolCalls: stream.toolCalls, streamEvents: stream.events, report, reportIssues, verification, verifyCmd,
+      changes: { files: changes.files, stat: changes.stat, turnPatch: changes.turnPatch, cumulativePatch: patch },
+      patch, applyHint: patch && session.gitPrefix ? `git -C "${session.gitPrefix.top}" apply --3way ${session.gitPrefix.prefix ? `--directory="${session.gitPrefix.prefix.replace(/\/$/, '')}" ` : ''}"${patch}"` : null,
+      stderrTail: excerpt(res.stderr.slice(-2000), 2000), promptChars: prompt.length,
+      detailsCmd: `node "${path.join(ROOT, 'bin', 'agy-bridge.mjs')}" show ${runId} --section findings|changes|commands|uncertainties|next|raw`,
+    };
+    const compact = renderCompact(run);
+    run.compactChars = compact.length;
+    writeJsonAtomic(path.join(runDir, 'run.json'), run);
+    fs.writeFileSync(path.join(runDir, 'compact.txt'), compact);
+    appendLedger(cfg, {
+      type: 'run', runId, session: name, turn, mode, kind: opts.kind ?? session.kind ?? null, model, tier: sel.tier, group: sel.group, modelVerified: model_.verified, modelLabels: labels, quotaDelta: delta,
+      conversationId, newConversation: !resuming, status, verdict: verification?.verdict ?? null,
+      findings: verification?.counts.findings ?? 0, corroborated: verification?.counts.corroborated ?? 0,
+      changedFiles: changes.files.length, verifyExit: verifyCmd?.exitCode ?? null, wallMs: res.wallMs,
+      agyUsage: result?.usage ?? null, promptChars: prompt.length, compactChars: compact.length, toolCalls: stream.toolCalls.length,
+      warnings: warnings.length, outcome: null,
+    });
+    return { exitCode, compact, run };
+  } finally {
+    lock.release();
+  }
+}

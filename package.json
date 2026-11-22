@@ -1,0 +1,10 @@
+{
+  "name": "claude-agy-bridge",
+  "version": "0.1.0",
+  "description": "Delegación mínima y verificable de Claude Code a Antigravity CLI (agy)",
+  "type": "module",
+  "private": true,
+  "bin": { "agy-bridge": "bin/agy-bridge.mjs" },
+  "engines": { "node": ">=22" },
+  "scripts": { "test": "node --test test/*.test.mjs" }
+}

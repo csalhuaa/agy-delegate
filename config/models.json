@@ -1,0 +1,68 @@
+{
+  "_comment": "Política de selección de modelos (V0). Editable a mano. Ver README §Selección de modelos. Los grupos reproducen los de `agy -p /usage` (fuente autoritativa); 'usageGroup' debe coincidir con el nombre que devuelve /usage.",
+  "groups": {
+    "gemini": {
+      "usageGroup": "Gemini Models",
+      "allowed": true,
+      "families": [
+        { "prefix": "gemini-4-neon-", "label": "Gemini 4 Neon" },
+        { "prefix": "gemini-4-hydrogen-", "label": "Gemini 4 Hydrogen" },
+        { "prefix": "gemini-3.8-flash-", "label": "Gemini 3.8 Flash" }
+      ]
+    },
+    "argon": {
+      "usageGroup": "Gemini 4 Argon",
+      "allowed": true,
+      "_note": "Cuota semanal propia en Pro, sin ventana de 5 h. Nunca se elige por defecto: solo con --tier/--model explícito o --allow-argon cuando el grupo principal está bajo umbral. Se avisa si se gasta más rápido que el ritmo lineal semanal.",
+      "pace": { "slack": 0.15 },
+      "families": [{ "prefix": "gemini-4-argon-", "label": "Gemini 4 Argon" }]
+    },
+    "thirdparty": {
+      "usageGroup": "Claude and GPT models",
+      "allowed": false,
+      "families": [
+        { "prefix": "claude-", "label": "Claude" },
+        { "prefix": "gpt-", "label": "GPT" }
+      ]
+    }
+  },
+  "_hydrogen": "gemini-4-hydrogen-* sigue permitido con --model (p. ej. tareas voluminosas donde la mitad de coste por token importe más que la calidad); no es tier por defecto.",
+  "_excluded": "Orchestrator (gemini-pro-orchestrator-*) se excluye: reparte el trabajo entre subagentes y modelos, con coste y modelo efectivo menos predecibles y verificables.",
+  "tiers": {
+    "light": {
+      "model": "gemini-3.8-flash-high",
+      "why": "tarea mecánica y de mucho volumen (inventarios, logs, localizar usos): el modelo más barato por token del grupo principal"
+    },
+    "standard": {
+      "model": "gemini-4-neon-medium",
+      "why": "investigación, depuración y pruebas: Neon es el más capaz del grupo principal (model card: Terminal-bench 4.1 65,2 %, FrontierCode 46,2 %, frente a ~54-57 % y 36 % de Hydrogen); cuesta ~2x Hydrogen por token, asumible con la cuota medida, y evitar retrabajo de Claude vale más"
+    },
+    "deep": {
+      "model": "gemini-4-neon-high",
+      "why": "implementación o razonamiento difícil: Neon con más esfuerzo de razonamiento"
+    },
+    "argon": {
+      "model": "gemini-4-argon-medium",
+      "why": "cuota semanal independiente; útil cuando el grupo principal está agotado o para sesiones largas de terminal (evidencia pública mixta)"
+    }
+  },
+  "kinds": {
+    "logs": "light",
+    "inventory": "light",
+    "docs": "light",
+    "explore": "standard",
+    "bug-hunt": "standard",
+    "review": "standard",
+    "debug": "standard",
+    "tests": "standard",
+    "impl": "deep",
+    "architecture": "deep"
+  },
+  "defaults": { "read": "standard", "write": "deep" },
+  "fallback": { "gemini": "argon" },
+  "quota": {
+    "check": true,
+    "cacheSec": 600,
+    "minRemaining": { "weekly": 0.1, "5h": 0.05 }
+  }
+}

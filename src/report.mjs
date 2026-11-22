@@ -1,0 +1,190 @@
+// Prompt, extracción del informe estructurado y verificación determinista.
+// Principio: lo que dice el agente son AFIRMACIONES; solo se marca como verificado lo que
+// este proceso puede comprobar por sí mismo (citas en archivos, diff de git, herramientas
+// observadas en el stream de agy, comando de verificación ejecutado aquí).
+import fs from 'node:fs';
+import path from 'node:path';
+
+export function buildPrompt({ mode, task, turn, omittedCount, refreshedFiles, adoptedFrom, verifyFeedback }) {
+  const lines = [
+    'You are a delegated engineering agent working for another agent (Claude), which will review your report.',
+    'WORKSPACE: your current directory is a disposable snapshot copy of the user repository. You may read, search and run commands here (tests, scripts, builds). Put scratch files in .agy-bridge/tmp/.',
+    mode === 'read'
+      ? 'MODE: INVESTIGATE. Do not modify the repository files (scratch files in .agy-bridge/tmp/ are fine). Running tests or scripts to confirm hypotheses is encouraged.'
+      : 'MODE: IMPLEMENT. Edit files inside the workspace and run the relevant tests yourself. Your changes are captured with git and reviewed before reaching the real repository.',
+    'Stay inside the workspace: do not read or write paths outside it. Actions that need user approval are auto-denied and END your turn with no output, so avoid destructive or out-of-workspace actions and do not ask questions: decide, and record doubts in "uncertainties".',
+  ];
+  if (adoptedFrom) lines.push(`This conversation continues earlier work that referred to ${adoptedFrom}. That location is not available now: the same repository is in your current directory; use relative paths.`);
+  if (omittedCount) lines.push(`${omittedCount} files were omitted from the snapshot (sensitive or too large); list in .agy-bridge/omitted.txt. Do not try to locate them elsewhere.`);
+  if (turn > 1) lines.push(`This is follow-up turn ${turn} of the same investigation. Reuse what you already learned; do not redo work.`);
+  // La verificación pesada la ejecuta el puente fuera del agente (a velocidad nativa); su resultado vuelve aquí.
+  if (verifyFeedback) lines.push(`After your previous turn the reviewer ran \`${verifyFeedback.command}\`: exit ${verifyFeedback.exitCode}. Output tail:\n${verifyFeedback.tail}`);
+  if (refreshedFiles?.length) lines.push(`The workspace was refreshed from the real repository. Files changed since your last turn: ${refreshedFiles.slice(0, 50).join(', ')}${refreshedFiles.length > 50 ? ' …' : ''}`);
+  lines.push(
+    'RULES:',
+    '- Every finding needs evidence: path relative to the workspace root, line number, and a quote copied VERBATIM from that file (1-3 lines, max 200 chars). Findings without verifiable evidence are discarded.',
+    '- commands_run and tests must list ONLY commands you actually executed in this turn, with their real exit code. If you did not run tests, use result "not_run". Never invent output.',
+    '- Put anything you could not verify in "uncertainties".',
+    '- Be concise: no file dumps, summary of at most 4 sentences. Stay within the task scope and stop when done.',
+    '- Write text fields in the same language as the task.',
+    '',
+    'TASK:',
+    task.trim(),
+    '',
+    'Return your final answer as JSON matching the provided schema.',
+  );
+  return lines.join('\n');
+}
+
+function tryJson(s) {
+  if (typeof s !== 'string') return null;
+  try { return JSON.parse(s); } catch { /* sigue */ }
+  const fenced = s.match(/```(?:json)?\s*([\s\S]*?)```/);
+  if (fenced) { try { return JSON.parse(fenced[1]); } catch { /* sigue */ } }
+  const a = s.indexOf('{');
+  const b = s.lastIndexOf('}');
+  if (a >= 0 && b > a) { try { return JSON.parse(s.slice(a, b + 1)); } catch { /* nada */ } }
+  return null;
+}
+
+export function extractReport(result) {
+  if (!result) return { report: null, issues: ['no_result_event'] };
+  const candidates = [result.structured_output, result.structuredOutput, result.output, result.result, result.response];
+  let raw = null;
+  for (const c of candidates) {
+    raw = c && typeof c === 'object' ? c : tryJson(c);
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) break;
+    raw = null;
+  }
+  if (!raw) return { report: null, issues: ['no_structured_output'] };
+  const issues = [];
+  const arr = (k) => { if (!Array.isArray(raw[k])) { if (raw[k] !== undefined) issues.push(`bad_${k}`); else issues.push(`missing_${k}`); return []; } return raw[k]; };
+  const report = {
+    summary: typeof raw.summary === 'string' ? raw.summary : (issues.push('missing_summary'), ''),
+    status: ['completed', 'partial', 'blocked'].includes(raw.status) ? raw.status : (issues.push('bad_status'), 'partial'),
+    findings: arr('findings').filter((f) => f && typeof f.claim === 'string').map((f) => ({
+      claim: f.claim, confidence: f.confidence ?? 'unknown',
+      evidence: Array.isArray(f.evidence) ? f.evidence.filter((e) => e && typeof e === 'object') : [],
+    })),
+    changes: arr('changes').filter((c) => c && typeof c.path === 'string'),
+    commands_run: arr('commands_run').filter((c) => c && typeof c.command === 'string'),
+    tests: arr('tests').filter((t) => t && typeof t.command === 'string'),
+    uncertainties: arr('uncertainties').filter((u) => typeof u === 'string'),
+    next_steps: Array.isArray(raw.next_steps) ? raw.next_steps.filter((u) => typeof u === 'string') : [],
+  };
+  if (!report.summary && !report.findings.length && !report.changes.length) return { report: null, issues: [...issues, 'empty_report'] };
+  return { report, issues };
+}
+
+const norm = (s) => String(s).replace(/\s+/g, ' ').trim();
+const normPath = (p) => String(p).replace(/\\/g, '/').replace(/^\.\//, '');
+
+export function checkEvidence(ws, ev) {
+  const rel = normPath(ev.path ?? '');
+  if (!rel || path.isAbsolute(rel) || /^[a-z]:/i.test(rel)) return 'absolute_path';
+  const abs = path.resolve(ws, rel);
+  if (!abs.startsWith(path.resolve(ws) + path.sep)) return 'outside_workspace';
+  let text;
+  try { text = fs.readFileSync(abs, 'utf8'); } catch { return 'missing_file'; }
+  const q = norm(ev.quote ?? '');
+  if (q.length < 3) return 'no_quote';
+  const fileLines = text.split(/\r?\n/);
+  const line = Number.isInteger(ev.line) ? ev.line : 0;
+  if (line > 0) {
+    const win = norm(fileLines.slice(Math.max(0, line - 4), line + 3).join('\n'));
+    if (win.includes(q)) return 'verified';
+  }
+  return norm(text).includes(q) ? 'verified_elsewhere' : 'quote_not_found';
+}
+
+const OK_EVIDENCE = new Set(['verified', 'verified_elsewhere']);
+
+export function verifyReport({ report, ws, mode, actualChanges, toolCalls, verifyCmd }) {
+  const findings = report.findings.map((f, i) => {
+    const ev = f.evidence.map((e) => ({ path: e.path, line: e.line, check: checkEvidence(ws, e) }));
+    const ok = ev.some((e) => OK_EVIDENCE.has(e.check));
+    return { id: `F${i + 1}`, claim: f.claim, confidence: f.confidence, status: ok ? 'corroborated' : 'unsupported', evidence: ev };
+  });
+
+  const actual = new Set(actualChanges.files.map((f) => normPath(f.path)));
+  const claimed = new Set(report.changes.map((c) => normPath(c.path)));
+  const changes = {
+    actual: [...actual], claimedNotMade: [...claimed].filter((p) => !actual.has(p)),
+    madeNotClaimed: [...actual].filter((p) => !claimed.has(p)), stat: actualChanges.stat,
+    readOnlyViolation: mode === 'read' && actual.size > 0,
+  };
+
+  // ¿Se observaron en el stream de agy los comandos que el agente dice haber ejecutado?
+  // Un comando denegado o fallido en agy (state ERROR) no cuenta como ejecutado.
+  const observed = toolCalls.filter((c) => c.status !== 'ERROR').map((c) => norm(JSON.stringify(c.params ?? '')));
+  const matchCmd = (cmd) => {
+    if (!toolCalls.length) return 'unknown';
+    const n = norm(cmd);
+    return observed.some((o) => o.includes(n) || o.includes(JSON.stringify(n).slice(1, -1))) ? 'observed' : 'not_observed';
+  };
+  const commands = report.commands_run.map((c) => ({ command: c.command, claimedExit: c.exit_code, check: matchCmd(c.command) }));
+  const tests = report.tests.map((t) => ({ command: t.command, claimedResult: t.result, check: t.result === 'not_run' ? 'n/a' : matchCmd(t.command) }));
+
+  const corroborated = findings.filter((f) => f.status === 'corroborated').length;
+  const problems = [];
+  if (findings.length && corroborated < findings.length) problems.push(`${findings.length - corroborated} hallazgo(s) sin evidencia verificable`);
+  if (changes.readOnlyViolation) problems.push('el agente modificó archivos en modo lectura (solo en el snapshot)');
+  if (changes.claimedNotMade.length) problems.push(`cambios declarados pero inexistentes: ${changes.claimedNotMade.join(', ')}`);
+  if (changes.madeNotClaimed.length && mode === 'write') problems.push(`cambios no declarados: ${changes.madeNotClaimed.join(', ')}`);
+  const notObserved = [...commands, ...tests].filter((c) => c.check === 'not_observed');
+  if (notObserved.length) problems.push(`${notObserved.length} comando(s)/prueba(s) declarados pero no observados en agy`);
+  if (verifyCmd && verifyCmd.exitCode !== 0) problems.push(`verificación falló: ${verifyCmd.command} (exit ${verifyCmd.exitCode})`);
+
+  const hasSupport = corroborated > 0 || (mode === 'write' && actual.size > 0 && verifyCmd?.exitCode === 0);
+  let verdict;
+  if (!hasSupport) verdict = 'unsupported';
+  else if (problems.length || report.status !== 'completed') verdict = 'partial';
+  else if (mode === 'write' && !verifyCmd) verdict = 'partial';
+  else verdict = 'corroborated';
+  if (mode === 'write' && !verifyCmd) problems.push('cambios sin comando de verificación (--verify)');
+
+  return { verdict, problems, findings, changes, commands, tests, counts: { findings: findings.length, corroborated } };
+}
+
+const MARK = { corroborated: '✓', unsupported: '✗' };
+const clip = (s, n) => { const t = norm(s); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
+
+export function renderCompact(run) {
+  const L = [];
+  const v = run.verification;
+  L.push(`agy-bridge ${run.runId} · sesión ${run.session} · conv ${run.conversationId ?? '?'}${run.newConversation ? ' (nueva)' : ' (reanudada)'} · turno ${run.turn}`);
+  const u = run.agyReported?.usage;
+  L.push(`estado: ${run.status}${v ? ` · veredicto: ${v.verdict} (${v.counts.corroborated}/${v.counts.findings} hallazgos corroborados)` : ''} · modelo: ${run.model.verified ? `${[...new Set(run.model.labels)].join(', ')} ✓` : `NO VERIFICADO (pedido ${run.model.requested})`} · ${Math.round(run.wallMs / 1000)}s${u?.total_tokens != null ? ` · ${u.total_tokens} tokens agy` : ''}`);
+  if (run.model.reason) L.push(`selección: ${clip(run.model.reason, 160)}`);
+  const q = run.quota;
+  if (q?.state) L.push(`cuota ${run.model.group}: antes ${q.state.summary}${q.delta ? ` · consumo aprox. ${Object.entries(q.delta).map(([w, d]) => `${w} ${(d * 100).toFixed(2)} pp`).join(', ')}` : ''}`);
+  if (run.error) L.push(`error: ${run.error}`);
+  if (run.status !== 'completed' && run.stderrTail?.trim()) L.push(`stderr agy: ${clip(run.stderrTail, 300)}`);
+  const failedTools = (run.toolCalls ?? []).filter((c) => c.status === 'ERROR');
+  if (failedTools.length) L.push(`herramientas denegadas/fallidas: ${failedTools.map((c) => `${c.name}${c.error ? ` (${clip(c.error, 80)})` : ''}`).slice(0, 3).join('; ')}`);
+  if (run.warnings?.length) L.push(`avisos: ${run.warnings.join(' | ')}`);
+  if (run.snapshotOmitted) L.push(`snapshot: ${run.snapshotOmitted} archivo(s) omitidos (secretos o >1 MB; ver .agy-bridge/omitted.txt)`);
+  if (!run.report) { L.push(`detalles: ${run.detailsCmd}`); return L.join('\n'); }
+  L.push(`resumen (agente, estado declarado: ${run.report.status}): ${clip(run.report.summary, 600)}`);
+  if (v.findings.length) {
+    L.push('hallazgos:');
+    for (const f of v.findings.slice(0, 8)) {
+      const e = f.evidence.find((x) => OK_EVIDENCE.has(x.check)) ?? f.evidence[0];
+      L.push(` [${MARK[f.status]}] ${f.id} (${f.confidence}) ${clip(f.claim, 220)}${e ? ` — ${e.path}:${e.line ?? '?'}${OK_EVIDENCE.has(e.check) ? '' : ` [${e.check}]`}` : ' — sin evidencia'}`);
+    }
+    if (v.findings.length > 8) L.push(` … ${v.findings.length - 8} más`);
+  }
+  const ch = v.changes;
+  if (ch.actual.length) L.push(`cambios reales (git): ${ch.actual.length} archivo(s) ${ch.stat ? `[${ch.stat}]` : ''} → parche: ${run.patch ?? '-'}`);
+  else L.push('cambios reales (git): ninguno');
+  const cmdObs = [...v.commands, ...v.tests];
+  if (cmdObs.length) L.push(`comandos/pruebas declarados: ${cmdObs.map((c) => `${clip(c.command, 50)} [${c.claimedResult ?? `exit ${c.claimedExit}`}; ${c.check}]`).join('; ')}`);
+  L.push(`herramientas observadas en agy: ${run.toolCallCount}`);
+  if (run.verifyCmd) L.push(`verificación local: \`${run.verifyCmd.command}\` → exit ${run.verifyCmd.exitCode}${run.verifyCmd.exitCode === 0 ? ' ✓' : ' ✗'}`);
+  if (v.problems.length) L.push(`problemas: ${v.problems.join(' | ')}`);
+  const unc = run.report.uncertainties;
+  if (unc.length) L.push(`incertidumbres (agente): ${unc.slice(0, 4).map((x) => clip(x, 140)).join(' | ')}${unc.length > 4 ? ` | … ${unc.length - 4} más` : ''}`);
+  if (run.report.next_steps.length) L.push(`siguientes pasos sugeridos: ${run.report.next_steps.length} (show --section next)`);
+  L.push(`detalles: ${run.detailsCmd}`);
+  return L.join('\n');
+}
