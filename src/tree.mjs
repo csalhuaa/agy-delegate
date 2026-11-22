@@ -74,12 +74,29 @@ const blobOf = (root, rel) => {
 };
 
 /**
+ * Datos para revertir un turno, guardados en el estado del puente al terminarlo: lista de cambios con el hash
+ * esperado de cada archivo y los bytes previos de los modificados o borrados. No dependen de los objetos sin
+ * referencias de .git/objects, que `git gc` elimina (por defecto, a las 2 semanas o con --prune=now).
+ */
+export function saveRevertData(root, pre, post, outDir) {
+  const entries = treeDiffEntries(root, pre, post);
+  const dir = path.join(outDir, 'revert');
+  entries.forEach((e, i) => {
+    if (e.status === 'A' || [e.oldMode, e.newMode].some((m) => m === '120000' || m === '160000')) return;
+    fs.mkdirSync(dir, { recursive: true });
+    e.saved = `revert/${String(i).padStart(4, '0')}`;
+    fs.writeFileSync(path.join(outDir, e.saved), preBytes(root, pre, e, path.join(root, e.path)));
+  });
+  return entries;
+}
+
+/**
  * Revierte los cambios de un turno SOLO si cada archivo sigue exactamente como lo dejó ese turno.
  * Si alguno cambió después (Claude, el usuario u otro turno), no toca nada y devuelve los conflictos.
- * El contenido se restaura como lo haría `git checkout` (finales de línea según autocrlf/.gitattributes).
+ * Usa los datos de saveRevertData (runDir); sin ellos, recurre a los árboles si git aún los conserva.
  */
-export function revertTurn(root, pre, post) {
-  const entries = treeDiffEntries(root, pre, post);
+export function revertTurn(root, pre, post, { entries: savedEntries, runDir } = {}) {
+  const entries = savedEntries ?? treeDiffEntries(root, pre, post);
   const conflicts = [];
   for (const e of entries) {
     if ([e.oldMode, e.newMode].some((m) => m === '120000' || m === '160000')) { conflicts.push(`${e.path}: enlace simbólico o submódulo (revísalo a mano)`); continue; }
@@ -93,7 +110,7 @@ export function revertTurn(root, pre, post) {
     const abs = path.join(root, e.path);
     if (e.status === 'A') fs.rmSync(abs); // creado por el turno y sin cambios desde entonces
     else {
-      const content = preBytes(root, pre, e, abs);
+      const content = e.saved && runDir ? fs.readFileSync(path.join(runDir, e.saved)) : preBytes(root, pre, e, abs);
       fs.mkdirSync(path.dirname(abs), { recursive: true });
       fs.writeFileSync(abs, content);
     }

@@ -1,6 +1,6 @@
 ---
 name: agy-delegate
-description: Delegate real engineering work to Gemini (Antigravity CLI, agy) working directly in the same repository, to save Claude quota - investigations across many files, debugging and root-cause analysis, implementations, refactors, writing and running tests. Gemini is a trusted, capable collaborator with the same project environment. Use proactively, without being asked, whenever handing the work over would save substantial Claude effort and the result can be reviewed proportionally. Skip trivial tasks and work that depends on decisions the user must make.
+description: Delegate real engineering work to Gemini (Antigravity CLI, agy) working directly in the same repository, to save Claude quota - investigations across many files, debugging and root-cause analysis, implementations, refactors, writing and running tests, and independent reviews of complex changes Claude made. Gemini is a trusted, capable collaborator with the same project environment. Before starting any substantial engineering task, use this skill to decide whether to hand it (or part of it) to Gemini; also when the user gives an Antigravity conversation ID. Skip trivial tasks and decisions the user must make.
 ---
 
 # Colaborar con Gemini (Antigravity) mediante agy-bridge
@@ -12,12 +12,19 @@ permisos nativos de Antigravity (Auto). Tú recibes un resumen compacto con evid
 exacto de lo que cambió en ese turno.
 
 ## Cuándo delegar (decídelo tú, sin que te lo pidan)
-Delega cuando entregarle el trabajo te ahorre esfuerzo sustancial y puedas describirlo sin depender de esta
+Antes de empezar una tarea sustancial, decide en un momento si Gemini puede hacerla entera o una parte. Delega
+cuando entregarle el trabajo te ahorre esfuerzo sustancial y puedas describirlo sin depender de esta
 conversación. Por ejemplo:
 - localizar la causa de un bug, entender un módulo o trazar un flujo por muchos archivos;
 - implementar una funcionalidad o un refactor bien definido, incluido hacer pasar sus pruebas;
 - escribir o ampliar pruebas, migraciones mecánicas o cambios repetitivos por el código;
-- ciclos de ejecutar, leer el error y corregir.
+- ciclos de ejecutar, leer el error y corregir;
+- **revisión independiente** de un cambio complejo que hiciste tú, antes de darlo por terminado. Usa `--kind review`
+  (modo lectura) y pide que examine `git diff` buscando errores, casos límite y pruebas que falten. Una segunda
+  opinión de otro modelo detecta errores que tú no verías releyendo tu propio trabajo.
+
+Puedes repartir: tú haces la parte que depende de esta conversación y Gemini la parte autocontenida (por ejemplo,
+tú diseñas la interfaz y Gemini implementa los casos y las pruebas).
 
 No delegues:
 - lo que resuelves con un par de lecturas o ediciones;
@@ -25,7 +32,9 @@ No delegues:
 - despliegues o acciones irreversibles;
 - cuando el usuario pide que lo hagas tú.
 
-Consulta `$B stats` de vez en cuando: si un tipo de tarea acumula retrabajo, encárgalo de otra forma o hazlo tú.
+Consulta `$B stats` de vez en cuando. Agrupa por tipo de tarea, modo y modelo confirmado, con el veredicto, el
+resultado (aceptado/retrabajo/rechazado), la duración y la cuota medianas. Si un tipo acumula retrabajo o
+consume mucha cuota para lo que aporta, encárgalo de otra forma, cambia de tier o hazlo tú.
 
 ## Coordinación: trabajo secuencial
 - Mientras Gemini trabaja en un repo, **no edites archivos de ese repo**. El puente impide dos turnos de agy a la

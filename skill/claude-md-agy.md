@@ -1,0 +1,3 @@
+# Colaboración con Gemini (agy-delegate)
+
+Punto de control obligatorio en tareas de ingeniería: antes de tu primera edición de código, o antes de una investigación que requiera leer varios archivos, invoca la skill `agy-delegate` y decide si Gemini (Antigravity, mismo repositorio) hace la tarea o una parte. Gemini es un colaborador competente y delegar ahorra cuota de Claude. Comunica la decisión en una línea: «Delego en Gemini: …» o «Lo hago yo: …» (con el motivo). Excepciones: tareas triviales (una o dos ediciones evidentes), preguntas sin cambios de código, decisiones que corresponden al usuario, o si el usuario pide que lo hagas tú. Si el usuario da un ID de conversación de Antigravity, continúala con esa skill.

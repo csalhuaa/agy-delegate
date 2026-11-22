@@ -126,25 +126,46 @@ function quota(cfg) {
 
 // Skill personal de Claude Code: unión de directorio ~/.claude/skills/agy-delegate → skill/agy-delegate.
 // Reversible (uninstall quita solo la unión) y sin copias que se desincronicen.
+// Instrucción persistente breve: UNA línea de import en ~/.claude/CLAUDE.md (el resto del archivo no se toca).
+function claudeMdHook() {
+  const file = process.env.AGY_BRIDGE_CLAUDE_MD || path.join(os.homedir(), '.claude', 'CLAUDE.md');
+  const line = `@${path.join(ROOT, 'skill', 'claude-md-agy.md').replace(/\\/g, '/')}`;
+  const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+  const present = text.split(/\r?\n/).some((l) => l.trim() === line);
+  return { file, line, text, present };
+}
+
 function skill(cfg, action) {
   const src = path.join(ROOT, 'skill', 'agy-delegate');
   const dir = process.env.AGY_BRIDGE_SKILLS_DIR || path.join(os.homedir(), '.claude', 'skills');
   const dst = path.join(dir, 'agy-delegate');
   const st = fs.lstatSync(dst, { throwIfNoEntry: false });
   const ours = st?.isSymbolicLink() && path.resolve(fs.readlinkSync(dst)).toLowerCase() === path.resolve(src).toLowerCase();
-  if (action === 'status') return st ? (ours ? `instalada: ${dst} → ${src}` : `existe ${dst} pero NO es la unión de este repo (no se toca)`) : 'no instalada';
+  const hook = claudeMdHook();
+  if (action === 'status') {
+    const s = st ? (ours ? `instalada: ${dst} → ${src}` : `existe ${dst} pero NO es la unión de este repo (no se toca)`) : 'no instalada';
+    return `${s}\ninstrucción persistente: ${hook.present ? `sí (${hook.file}: ${hook.line})` : 'no'}`;
+  }
   if (action === 'install') {
-    if (ours) return `ya instalada: ${dst}`;
-    if (st) throw new BridgeError('skill_conflict', `Ya existe ${dst} y no es la unión de este repo; no se sobrescribe.`, EXIT.conflict);
-    fs.mkdirSync(dir, { recursive: true });
-    fs.symlinkSync(src, dst, 'junction');
-    return `instalada: ${dst} → ${src}\nReinicia Claude Code (o abre una sesión nueva) para que la cargue. Desinstalar: node bin/agy-bridge.mjs skill uninstall`;
+    if (st && !ours) throw new BridgeError('skill_conflict', `Ya existe ${dst} y no es la unión de este repo; no se sobrescribe.`, EXIT.conflict);
+    if (!ours) { fs.mkdirSync(dir, { recursive: true }); fs.symlinkSync(src, dst, 'junction'); }
+    if (!hook.present) {
+      const eol = hook.text.includes('\r\n') ? '\r\n' : '\n';
+      const sep = hook.text && !hook.text.endsWith('\n') ? eol : '';
+      fs.mkdirSync(path.dirname(hook.file), { recursive: true });
+      fs.appendFileSync(hook.file, `${sep}${hook.line}${eol}`);
+    }
+    return `${ours ? 'ya instalada' : 'instalada'}: ${dst} → ${src}\ninstrucción persistente: ${hook.present ? 'ya estaba' : 'añadida'} en ${hook.file} (${hook.line})\nAbre una sesión nueva de Claude Code para que la cargue. Desinstalar: node bin/agy-bridge.mjs skill uninstall`;
   }
   if (action === 'uninstall') {
-    if (!st) return 'no estaba instalada';
-    if (!ours) throw new BridgeError('skill_conflict', `${dst} no es la unión de este repo; no se borra.`, EXIT.conflict);
-    fs.rmSync(dst, { recursive: false, force: true });
-    return `desinstalada (se quitó la unión ${dst}; skill/agy-delegate sigue intacta)`;
+    if (st && !ours) throw new BridgeError('skill_conflict', `${dst} no es la unión de este repo; no se borra.`, EXIT.conflict);
+    if (ours) fs.rmSync(dst, { recursive: false, force: true });
+    if (hook.present) {
+      // Quita solo esa línea exacta; conserva el resto del archivo y sus finales de línea.
+      const kept = hook.text.split(/(?<=\n)/).filter((l) => l.trim() !== hook.line).join('');
+      fs.writeFileSync(hook.file, kept);
+    }
+    return `desinstalada (${ours ? `se quitó la unión ${dst}` : 'no había unión'}; ${hook.present ? `se quitó la línea de ${hook.file}` : 'sin instrucción persistente'}; skill/agy-delegate sigue intacta)`;
   }
   throw new BridgeError('usage', 'skill install|uninstall|status', EXIT.usage);
 }

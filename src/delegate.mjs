@@ -7,7 +7,7 @@ import { sanitizedEnv, ROOT } from './config.mjs';
 import { buildAgySettings, outsideWorkspacePaths, sandboxEnabled, agyFlags } from './permissions.mjs';
 import { runAgy, parseAgyLog, parseStream, isGeminiLabel, excerpt, redact } from './agy.mjs';
 import { createSnapshot, fingerprint, diffFingerprints, captureTurnChanges, gitPrefix, BRIDGE_DIR } from './snapshot.mjs';
-import { repoRoot, treeSnapshot, treeChanges, treeDiffEntries, gitState, revertTurn } from './tree.mjs';
+import { repoRoot, treeSnapshot, treeChanges, treeDiffEntries, gitState, revertTurn, saveRevertData } from './tree.mjs';
 import { buildPrompt, extractReport, verifyReport, renderCompact } from './report.mjs';
 import { selectModel, labelFamily, queryUsage, quotaCheck, quotaDelta, QUOTA_ERROR_RE } from './models.mjs';
 import {
@@ -92,7 +92,8 @@ export function verifySession(cfg, { session: name, command, timeoutSec = 300 })
     const expected = run.postTree ?? session.lastPostTree;
     // También vale el estado que dejó una verificación anterior de este mismo turno (p. ej. snapshots de pruebas).
     if (expected && tree !== expected && tree !== session.lastVerify?.tree) {
-      const files = treeDiffEntries(session.root, expected, tree).map((e) => e.path);
+      let files = [];
+      try { files = treeDiffEntries(session.root, expected, tree).map((e) => e.path); } catch { files = ['(detalle no disponible: git gc limpió el árbol anterior)']; }
       throw new BridgeError('workspace_changed', `El código cambió después del último turno (${files.slice(0, 8).join(', ')}${files.length > 8 ? '…' : ''}); no coincide con lo que dejó Gemini. Ejecuta las pruebas directamente o haz un nuevo turno.`, EXIT.integrity);
     }
     const v = runVerify(command, session.ws, timeoutSec, sanitizedEnv().env, runDir);
@@ -133,7 +134,7 @@ export function revertRun(cfg, runId) {
   const session = loadSession(cfg, run.session) ?? { name: run.session, isolation: 'direct', root: run.root };
   const locks = lockSessionAndRepo(cfg, { ...session, isolation: 'direct', root: run.root });
   try {
-    const r = revertTurn(run.root, run.preTree, run.postTree);
+    const r = revertTurn(run.root, run.preTree, run.postTree, { entries: run.revert ?? undefined, runDir: path.join(cfg.runsDir, runId) });
     appendLedger(cfg, { type: 'revert', runId, ok: r.ok, restored: r.restored.length, conflicts: r.conflicts.length });
     if (!r.ok) return { exitCode: EXIT.conflict, text: `No se revirtió nada: ${r.conflicts.length} archivo(s) cambiaron después del turno.\n${r.conflicts.map((c) => `  ${c}`).join('\n')}\nRevisa el parche (${run.patch}) y decide qué conservar.` };
     return { exitCode: EXIT.ok, text: `Revertido ${runId}: ${r.restored.length} archivo(s) vuelven al estado previo al turno.\n${r.restored.map((c) => `  ${c}`).join('\n')}\nLos contenidos del turno siguen en git (árbol ${run.postTree}).` };
@@ -351,10 +352,13 @@ export async function delegate(cfg, opts) {
 
     let changes;
     let postTree;
+    let revertEntries = null;
     if (direct) {
       // Lo que cambió en el árbol de trabajo durante el turno (Claude no edita mientras tanto).
       postTree = treeSnapshot(session.root, runDir);
       changes = treeChanges(session.root, preTree, postTree, runDir);
+      // Lo necesario para revert, fuera de .git: sobrevive a git gc.
+      if (changes.files.length) revertEntries = saveRevertData(session.root, preTree, postTree, runDir);
       const gitAfter = gitState(session.root);
       if (gitAfter.head !== gitBefore.head || gitAfter.ref !== gitBefore.ref) warnings.push(`HEAD o la rama cambiaron durante el turno (${gitBefore.ref ?? gitBefore.head} → ${gitAfter.ref ?? gitAfter.head}): revisa git log`);
       if (gitAfter.index !== gitBefore.index) warnings.push('el índice de git (área de preparación) cambió durante el turno: revisa git status');
@@ -460,7 +464,7 @@ export async function delegate(cfg, opts) {
     // Modo directo: los cambios ya están en el repo; el parche del turno es para revisarlos (o revertirlos).
     const patch = direct ? changes.turnPatch : changes.cumulativePatch;
     const run = {
-      runId, session: name, turn, mode, isolation: session.isolation, root: session.root, preTree, postTree,
+      runId, session: name, turn, mode, isolation: session.isolation, root: session.root, preTree, postTree, revert: revertEntries,
       kind: opts.kind ?? session.kind ?? null, repo: session.repo, ws: session.ws, conversationId,
       newConversation: !resuming, status, error, warnings, model: model_, effectivePermission: log.toolPermission, sandbox: { requested: sandbox, effective: log.sandbox },
       wallMs: res.wallMs, exitCode: res.exitCode, abortReason: res.abortReason ?? null,

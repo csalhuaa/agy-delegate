@@ -9,7 +9,7 @@ import { parseAgyLog, parseStream, redact } from '../src/agy.mjs';
 import { extractReport, verifyReport, renderCompact } from '../src/report.mjs';
 import { denyReason, fingerprint, diffFingerprints, git } from '../src/snapshot.mjs';
 import { sanitizedEnv } from '../src/config.mjs';
-import { treeSnapshot, treeDiffEntries, gitState, revertTurn, repoRoot } from '../src/tree.mjs';
+import { treeSnapshot, treeDiffEntries, gitState, revertTurn, repoRoot, saveRevertData } from '../src/tree.mjs';
 import { quotaCheck } from '../src/models.mjs';
 import { median } from '../src/store.mjs';
 
@@ -345,6 +345,31 @@ test('revertTurn: todo o nada; restaura modificados y borrados y quita los cread
   } finally {
     fs.rmSync(r.dir, { recursive: true, force: true });
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('revert sobrevive a git gc --prune=now: usa los bytes guardados por el puente', () => {
+  const r = tmpRepo();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agyb-idx-'));
+  const runDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agyb-run-'));
+  try {
+    r.w('a.txt', 'commit\n'); r.g('add', '-A'); r.g('commit', '-qm', 'i');
+    r.w('a.txt', 'cambio del usuario sin commit\n'); r.w('u.txt', 'no seguido\n');
+    const before = r.state();
+    const pre = treeSnapshot(r.dir, tmp);
+    r.w('a.txt', 'gemini\n'); fs.rmSync(path.join(r.dir, 'u.txt')); r.w('n.txt', 'nuevo\n');
+    const post = treeSnapshot(r.dir, tmp);
+    const entries = saveRevertData(r.dir, pre, post, runDir);
+    r.g('gc', '--prune=now', '--quiet');
+    assert.throws(() => r.g('cat-file', '-t', pre), 'git gc eliminó el árbol previo (sin referencias)');
+    const res = revertTurn(r.dir, pre, post, { entries, runDir });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(fs.readFileSync(path.join(r.dir, 'a.txt'), 'utf8'), 'cambio del usuario sin commit\n');
+    assert.equal(fs.readFileSync(path.join(r.dir, 'u.txt'), 'utf8').replace(/\r\n/g, '\n'), 'no seguido\n');
+    assert.ok(!fs.existsSync(path.join(r.dir, 'n.txt')));
+    assert.deepEqual(r.state(), before, 'estado del usuario intacto');
+  } finally {
+    for (const d of [r.dir, tmp, runDir]) fs.rmSync(d, { recursive: true, force: true });
   }
 });
 

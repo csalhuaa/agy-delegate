@@ -414,6 +414,7 @@ describe('modo escritura', () => {
     assert.match(cli(sb, ['show', run.runId]).out, /verificación local: .* exit 0 ✓/);
     assert.ok(ledger(sb).some((e) => e.type === 'verify' && e.exitCode === 0 && e.tree === run.postTree));
 
+    git(sb.repo, 'gc', '--prune=now', '--quiet'); // revert no depende de objetos sin referencias
     const rv = cli(sb, ['revert', run.runId]);
     assert.equal(rv.code, 0, rv.out + rv.err);
     assert.match(fs.readFileSync(path.join(sb.repo, 'src', 'app.js'), 'utf8'), /a - b/);
@@ -772,15 +773,23 @@ describe('V1: sandbox, rendimiento y skill', () => {
   test('skill: instalación reversible mediante unión, sin pisar nada ajeno', () => {
     const sb = sandbox();
     const dir = path.join(sb.root, 'skills');
-    const env = { AGY_BRIDGE_SKILLS_DIR: dir };
-    assert.match(cli(sb, ['skill', 'status'], env).out, /no instalada/);
+    const claudeMd = path.join(sb.root, 'CLAUDE.md');
+    const ajeno = '@RTK.md\r\n\r\n# Mis reglas\r\nno tocar\r\n';
+    fs.writeFileSync(claudeMd, ajeno);
+    const env = { AGY_BRIDGE_SKILLS_DIR: dir, AGY_BRIDGE_CLAUDE_MD: claudeMd };
+    assert.match(cli(sb, ['skill', 'status'], env).out, /no instalada\ninstrucción persistente: no/);
     const i = cli(sb, ['skill', 'install'], env);
     assert.equal(i.code, 0, i.err);
     assert.ok(fs.existsSync(path.join(dir, 'agy-delegate', 'SKILL.md')), 'la unión expone SKILL.md');
-    assert.match(cli(sb, ['skill', 'status'], env).out, /instalada: /);
-    assert.match(cli(sb, ['skill', 'install'], env).out, /ya instalada/);
+    const withHook = fs.readFileSync(claudeMd, 'utf8');
+    assert.ok(withHook.startsWith(ajeno), 'lo ajeno queda intacto');
+    assert.match(withHook, /^@.*\/skill\/claude-md-agy\.md\r\n$/m);
+    assert.match(cli(sb, ['skill', 'status'], env).out, /instalada: .*\ninstrucción persistente: sí/);
+    assert.match(cli(sb, ['skill', 'install'], env).out, /ya instalada[\s\S]*ya estaba/);
+    assert.equal(fs.readFileSync(claudeMd, 'utf8'), withHook, 'idempotente: no duplica la línea');
     assert.equal(cli(sb, ['skill', 'uninstall'], env).code, 0);
     assert.ok(!fs.existsSync(path.join(dir, 'agy-delegate')));
+    assert.equal(fs.readFileSync(claudeMd, 'utf8'), ajeno, 'uninstall deja CLAUDE.md exactamente como estaba');
     assert.ok(fs.existsSync(path.join(HERE, '..', 'skill', 'agy-delegate', 'SKILL.md')), 'el original sigue');
     fs.mkdirSync(path.join(dir, 'agy-delegate'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'agy-delegate', 'SKILL.md'), 'mía');

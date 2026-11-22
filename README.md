@@ -140,10 +140,15 @@ Decisión V1:
 ## Skill de Claude Code (V1)
 
 ```powershell
-node bin/agy-bridge.mjs skill install     # unión ~/.claude/skills/agy-delegate → skill/agy-delegate
+node bin/agy-bridge.mjs skill install     # unión ~/.claude/skills/agy-delegate + 1 línea @import en ~/.claude/CLAUDE.md
 node bin/agy-bridge.mjs skill status
-node bin/agy-bridge.mjs skill uninstall   # quita solo la unión; no toca nada ajeno
+node bin/agy-bridge.mjs skill uninstall   # quita la unión y esa línea exacta; no toca nada ajeno
 ```
+**Instrucción persistente.** La línea `@D:/claude-agy-bridge/skill/claude-md-agy.md` en `~/.claude/CLAUDE.md` añade
+un punto de control: antes de la primera edición, o de una investigación amplia, Claude invoca la skill y decide
+si delega. Se probó con sesiones nuevas de `claude -p`:
+- solo con la skill y una instrucción genérica, Claude se puso a editar directamente;
+- con el punto de control explícito, invocó la skill antes de editar.
 Tras instalar, abre una sesión nueva de Claude Code. La skill trata a Gemini como un colaborador competente.
 - **Cuándo delega:** Claude decide sin umbrales rígidos. Delega investigaciones, implementaciones, refactors,
   depuración y pruebas cuando entregarlas le ahorre esfuerzo sustancial. Nada trivial ni dependiente de decisiones
