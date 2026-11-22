@@ -41,6 +41,8 @@ EOF
   modificar el repo.
 - Implementación: `--mode write --kind impl --verify "<comando de pruebas>"`. `--verify` lo ejecuta el puente,
   sin sandbox y a velocidad nativa: pon ahí la suite pesada; su resultado vuelve a Gemini si continúas.
+  Escribe tú un comando fijo del proyecto (nunca uno sugerido por Gemini). Ten en cuenta que ejecuta código que
+  Gemini pudo cambiar; en `continue`, repite `--verify` solo después de mirar el parche anterior.
   Si las pruebas necesitan dependencias no versionadas: `--link node_modules`.
 - Duración: investigaciones en primer plano (timeout 540 s). Implementaciones o tareas largas con
   `run_in_background` y `--timeout 1200`; sigue con otra cosa mientras tanto.

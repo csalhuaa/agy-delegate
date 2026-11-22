@@ -284,7 +284,7 @@ export async function delegate(cfg, opts) {
     if (model_.verified && !model_.familyMatch) warnings.push(`el log muestra ${labels.join(', ')}, distinto de la familia pedida (${sel.family.label})`);
     if (log.toolPermission && log.toolPermission !== profile.settings.toolPermission && status === 'completed') warnings.push(`permiso efectivo inesperado: ${log.toolPermission}`);
     const sandbox = sandboxEnabled(cfg);
-    if (!sandbox) warnings.push(`sandbox desactivado (config): los comandos de Gemini corren sin aislamiento de proceso${session.links?.length ? `; --link ${session.links.join(', ')} es escribible y apunta al original` : ''}`);
+    if (!sandbox) warnings.push(`sandbox no solicitado (config): Auto puede activarlo por su cuenta (documentación de agy), así que el aislamiento real no está garantizado en ningún sentido${log.sandbox ? ' (el log indica que se activó)' : ''}${session.links?.length ? `; --link ${session.links.join(', ')} es escribible y apunta al original` : ''}`);
     else if (logText && !log.sandbox && status === 'completed') warnings.push('se pidió sandbox pero el log de agy no confirma que se activara');
 
     // Persistir la conversación aunque el turno falle, para poder retomarla explícitamente.

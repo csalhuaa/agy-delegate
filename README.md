@@ -85,7 +85,11 @@ Decisión V1:
   `AGY_BRIDGE_SANDBOX=0` para una sesión). El log de agy confirma si se activó y el resumen avisa si no.
 - **Verificación pesada fuera del agente:** `--verify` la ejecuta el puente sin sandbox y a velocidad nativa; su
   resultado entra en el prompt del siguiente `continue`. Gemini ejecuta pruebas focalizadas; la suite completa,
-  el puente.
+  el puente. El comando solo puede venir de `--verify` en la línea de comandos (lo escribe Claude o tú; nunca se
+  toma del informe de Gemini ni se repite solo en `continue`). Pero lo que ejecuta (tests, scripts de
+  `package.json`, Makefile…) es código de la copia, que Gemini pudo modificar, y corre sin sandbox con tus
+  permisos y el entorno saneado. Equivale a aplicar el parche y lanzar las pruebas sin revisarlo antes; en repos
+  propios es razonable. Si no quieres asumirlo, omite `--verify`.
 - **Qué pierdes con `enabled: false`** (más rápido, como tu Antigravity habitual): los comandos de Gemini corren
   como tú y pueden escribir fuera de la copia (incluido el repo original o lo enlazado con `--link`), leer
   credenciales con la shell (las reglas deny solo cubren las herramientas de archivo) y usar la red sin el proxy.
@@ -93,6 +97,12 @@ Decisión V1:
   copia para las herramientas de archivo, el aviso si el original cambia durante la ejecución y la revisión del
   parche. Recomendación: mantenerlo activado hasta tener historial de implementaciones reales; si las pruebas de
   tus repos resultan lentas, desactivarlo es razonable para repos propios.
+- **Limitación comprobada (2026-11-22):** con `enabled: false`, agy acepta `agentMode: auto` +
+  `enableTerminalSandbox: false` (`/config`, 0 tokens) y el log de arranque no activa el sandbox de sesión, pero la
+  [documentación oficial](https://antigravity.google/docs/agent-settings.md) indica que **Auto activa el sandbox
+  automáticamente**. Sin una ejecución real no se sabe cuál prevalece, así que `enabled: false` **no garantiza**
+  ni velocidad ni ausencia de aislamiento. Desactivarlo de verdad exigiría salir de Auto, y en headless eso hace
+  que se denieguen los comandos. Por eso el interruptor se mantiene en `true` y el aviso del resumen lo explica.
 - Sobrecoste propio del puente: ≈1,4 s por ejecución (copia, git, verificación, registro) en un repo pequeño, más
   una consulta `/usage` (≈4,8 s); la posterior se reutiliza como previa de la siguiente durante 10 min.
 
@@ -138,15 +148,15 @@ corroboración, `outcome` y cuota: es la base para ajustar la tabla con datos.
 
 ## Ejecuciones reales
 
-| | 1.ª (2026-11-21) | 2.ª (2026-11-22) |
-|---|---|---|
-| Configuración | `strict`, Hydrogen Medium | Auto + request-review, Neon Medium |
-| Resultado | turno cancelado al denegar `Get-ChildItem`; sin informe | **completed**, 3/3 hallazgos corroborados, `outcome: accepted` |
-| Herramientas | 1 comando denegado, 3 lecturas | 1 listado, 7 lecturas, `node src/index.js; node --test` en el sandbox; 0 denegaciones |
-| Tokens | 19 952 (1 llamada) | 28 226: entrada 24 483 (+36 358 de caché), salida 3 743, razonamiento 2 121; 3 llamadas |
-| Tiempo | 11 s agy | 49 s de turno, 54 s agy, 66 s en total con las dos consultas de cuota |
-| Cuota medida | 0,11 pp (5 h) / 0,03 pp (semana) | 0,45 pp (5 h) / 0,13 pp (semana), incluye el revisor Flash Lite |
-| Original | sin cambios | sin cambios (hash y mtime, incluido `.git`) |
+| | 1.ª (2026-11-21) | 2.ª (2026-11-22) | 3.ª (2026-11-22, escritura) |
+|---|---|---|---|
+| Configuración | `strict`, Hydrogen Medium | Auto + request-review, Neon Medium | Auto + request-review, Neon High, `--mode write --kind impl --verify "node --test"` |
+| Resultado | turno cancelado al denegar `Get-ChildItem`; sin informe | **completed**, 3/3 hallazgos corroborados, `outcome: accepted` | **completed**, 2 bugs corregidos con causa raíz + 3 pruebas de regresión; `--verify` exit 0 (4/4); `accepted` |
+| Herramientas | 1 comando denegado, 3 lecturas | 1 listado, 7 lecturas, `node src/index.js; node --test` en el sandbox; 0 denegaciones | 17 herramientas (lecturas, ediciones y `node --test` en la copia); 0 denegaciones, 0 avisos |
+| Tokens | 19 952 (1 llamada) | 28 226: entrada 24 483 (+36 358 de caché), salida 3 743, razonamiento 2 121; 3 llamadas | 39 507: entrada 32 781 (+109 858 de caché), salida 6 726, razonamiento 4 155 |
+| Tiempo | 11 s agy | 49 s de turno, 54 s agy, 66 s en total con las dos consultas de cuota | 110 s en total |
+| Cuota medida | 0,11 pp (5 h) / 0,03 pp (semana) | 0,45 pp (5 h) / 0,13 pp (semana), incluye el revisor Flash Lite | 0,84 pp (5 h) / 0,24 pp (semana) |
+| Original | sin cambios | sin cambios (hash y mtime, incluido `.git`) | sin cambios (hash de los 43 archivos); parche aplicado en un clon: 4/4 pruebas, `Total PE: 129.8` |
 
 Verificado en la 2.ª: log `toolPermission=request-review`, `SetCycleMode: auto`, sandbox activado, 14 reglas
 deny cargadas, modelo `Gemini 4 Neon (Medium)` por `cloudcode-pa`; el informe llega en `result.structured_output`
@@ -182,9 +192,10 @@ respaldo bloquean el siguiente (`rework_loop`); `--force-turn` lo salta.
 - La copia no incluye historial git ni archivos ignorados; copiar repos grandes cuesta segundos.
 - Los logs de agy (`.state/runs/*/agy.log`) contienen tu correo: no compartirlos.
 
-## Pendiente para delegar implementaciones reales
-1. Una ejecución real en modo escritura (`--mode write --kind impl --verify`) sobre el repo ficticio: confirmar que
-   Auto edita en headless sin denegaciones, que el parche aplica con `applyHint` y el bucle `--verify` → `continue`.
-2. Si se desactiva el sandbox: una ejecución real con `enabled: false` para confirmar que Auto no deniega más
-   comandos sin él.
+## Pendiente
+1. Validado en la 3.ª ejecución: Auto edita en headless sin denegaciones, `--verify` funciona y el parche aplica. El
+   `continue` con el resultado de `--verify` solo está probado con el agy simulado, porque no hizo falta en la
+   ejecución real. Para su primer uso real basta la revisión normal del parche.
+2. Sandbox desactivado: ver la limitación en «Rendimiento y sandbox». Antes de usar `enabled: false` hay que hacer
+   una ejecución real para saber si Auto lo reactiva.
 3. Con ~20-30 ejecuciones registradas, ajustar `config/models.json` por kind con `stats`.

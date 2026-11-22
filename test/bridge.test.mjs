@@ -578,7 +578,7 @@ describe('V1: sandbox, rendimiento y skill', () => {
     assert.ok(!a.argv.includes('--sandbox'));
     assert.equal(a.settings.enableTerminalSandbox, false);
     assert.equal(a.settings.toolPermission, 'request-review', 'sin sandbox no se relajan los permisos');
-    assert.match(off.out, /sandbox desactivado \(config\).*--link deps es escribible/);
+    assert.match(off.out, /sandbox no solicitado \(config\): Auto puede activarlo.*--link deps es escribible/);
     const unconfirmed = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { FAKE_AGY_NO_SANDBOX_LOG: '1', FAKE_AGY_REPORT: goodReport() });
     assert.match(unconfirmed.out, /el log de agy no confirma que se activara/);
   });
