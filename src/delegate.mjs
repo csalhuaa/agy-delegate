@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { sanitizedEnv, ROOT } from './config.mjs';
 import { buildAgySettings, outsideWorkspacePaths, sandboxEnabled, agyFlags } from './permissions.mjs';
 import { runAgy, parseAgyLog, parseStream, isGeminiLabel, excerpt } from './agy.mjs';
-import { createSnapshot, fingerprint, diffFingerprints, captureTurnChanges, gitPrefix, BRIDGE_DIR } from './snapshot.mjs';
+import { createSnapshot, fingerprint, diffFingerprints, captureTurnChanges, gitPrefix, git, BRIDGE_DIR } from './snapshot.mjs';
 import { buildPrompt, extractReport, verifyReport, renderCompact } from './report.mjs';
 import { selectModel, labelFamily, queryUsage, quotaCheck, quotaDelta, QUOTA_ERROR_RE } from './models.mjs';
 import {
@@ -47,6 +47,56 @@ export function storeUsage(cfg, u) {
   return u;
 }
 
+function sessionOwning(cfg, conversationId) {
+  if (!fs.existsSync(cfg.sessionsDir)) return null;
+  for (const f of fs.readdirSync(cfg.sessionsDir).filter((x) => x.endsWith('.json') && !x.endsWith('.fingerprint.json'))) {
+    try { const s = JSON.parse(fs.readFileSync(path.join(cfg.sessionsDir, f), 'utf8')); if (s.conversationId === conversationId) return s.name; } catch { /* ilegible */ }
+  }
+  return null;
+}
+
+/**
+ * Verificación local tras REVISAR el parche: ejecuta el comando que escribe Claude o el usuario (nunca uno
+ * propuesto por Gemini) sobre el workspace de la sesión, a velocidad nativa y sin sandbox. Solo corre si el
+ * workspace coincide exactamente con el último parche capturado, es decir, con lo que se revisó.
+ */
+export function verifySession(cfg, { session: name, command, timeoutSec = 300 }) {
+  if (!command?.trim()) throw new BridgeError('usage', 'Falta --cmd "COMANDO" (p. ej. "npm test").', EXIT.usage);
+  const session = loadSession(cfg, checkName(name));
+  if (!session) throw new BridgeError('session_missing', `No existe la sesión "${name}".`, EXIT.usage);
+  if (!session.lastRunId) throw new BridgeError('usage', 'La sesión no tiene ningún turno que verificar.', EXIT.usage);
+  const lock = acquireLock(cfg, session.name);
+  try {
+    const dirty = git(session.ws, ['status', '--porcelain', '--untracked-files=all']).trim();
+    if (dirty) throw new BridgeError('workspace_changed', `El workspace cambió después del último turno; no coincide con el parche revisado:\n${excerpt(dirty, 600)}`, EXIT.integrity);
+    const runDir = path.join(cfg.runsDir, session.lastRunId);
+    const runPath = path.join(runDir, 'run.json');
+    const run = JSON.parse(fs.readFileSync(runPath, 'utf8'));
+    const head = git(session.ws, ['rev-parse', 'HEAD']).trim();
+    const v = runVerify(command, session.ws, timeoutSec, sanitizedEnv().env, runDir);
+    const after = git(session.ws, ['status', '--porcelain', '--untracked-files=all']).trim();
+    v.head = head;
+    v.leftChanges = after ? excerpt(after, 600) : null; // p. ej. artefactos de build; no forman parte del parche
+    run.verifyCmd = v;
+    if (run.report) run.verification = verifyReport({ report: run.report, ws: session.ws, mode: run.mode, actualChanges: run.changes, toolCalls: run.toolCalls ?? [], verifyCmd: v });
+    writeJsonAtomic(runPath, run);
+    fs.writeFileSync(path.join(runDir, 'compact.txt'), renderCompact(run));
+    session.lastVerify = { command: v.command, exitCode: v.exitCode, tail: excerpt(v.tail, 1200) };
+    session.updatedAt = new Date().toISOString();
+    saveSession(cfg, session);
+    appendLedger(cfg, { type: 'verify', runId: run.runId, session: session.name, command: v.command, exitCode: v.exitCode, timedOut: v.timedOut, wallMs: v.wallMs });
+    const ok = v.exitCode === 0;
+    const lines = [
+      `verificación local ${run.runId}: \`${v.command}\` → ${v.timedOut ? 'TIMEOUT' : `exit ${v.exitCode}`} ${ok ? '✓' : '✗'} · ${Math.round(v.wallMs / 100) / 10}s${run.verification ? ` · veredicto: ${run.verification.verdict}` : ''}`,
+    ];
+    if (!ok) lines.push(`salida (final):\n${v.tail}`, `El resultado se enviará a Gemini en el próximo "continue --session ${session.name}".`);
+    if (v.leftChanges) lines.push(`⚠ la verificación dejó cambios en el workspace (no incluidos en el parche): ${v.leftChanges}`);
+    return { exitCode: ok ? EXIT.ok : EXIT.failed, text: lines.join('\n') };
+  } finally {
+    lock.release();
+  }
+}
+
 function runVerify(command, ws, timeoutSec, env, runDir) {
   const started = performance.now();
   const r = spawnSync(command, { cwd: ws, shell: true, encoding: 'utf8', timeout: timeoutSec * 1000, env, windowsHide: true, maxBuffer: 64 * 1024 * 1024 });
@@ -66,6 +116,7 @@ export async function delegate(cfg, opts) {
   if (opts.action === 'start' && existing) throw new BridgeError('session_exists', `La sesión "${name}" ya existe (conv ${existing.conversationId ?? '?'}). Usa "continue" o elige otro nombre.`, EXIT.usage);
   if (opts.action === 'continue' && !existing) throw new BridgeError('session_missing', `No existe la sesión "${name}". No se crea una nueva automáticamente: usa "start".`, EXIT.usage);
   if (!opts.task?.trim()) throw new BridgeError('no_task', 'Falta la tarea (--task o --task-file).', EXIT.usage);
+  if (opts.verify) throw new BridgeError('usage', '--verify ya no se ejecuta al terminar el turno (correría código sin revisar fuera del sandbox). Revisa el parche y después: agy-bridge verify --session N --cmd "CMD".', EXIT.usage);
 
   const lock = acquireLock(cfg, name);
   const warnings = [...lock.warnings];
@@ -96,8 +147,10 @@ export async function delegate(cfg, opts) {
       // lo autorizó (--allow-argon) y la política declara esa alternativa. Nunca en silencio.
       if (cfg.models.quota.check) {
         quotaBefore = usageCached(cfg, () => queryUsage({ agyCmd: cfg.agyCmd, env, cwd: runDir, model: sel.model, settingsPath: usageSettings }));
-        if (!quotaBefore.ok) warnings.push(`cuota no consultable (${quotaBefore.error}); se continúa sin control de cuota`);
-        else {
+        // Falla cerrado: sin /usage no se sabe si se rebasa el umbral (ni si /usage dejó de ser gratuito).
+        // Para delegar igualmente, desactívalo a sabiendas: "quota": {"check": false} en config/models.json.
+        if (!quotaBefore.ok) throw new BridgeError('quota_unknown', `No se pudo consultar la cuota (${quotaBefore.error}); no se delega sin control de cuota. Revisa "agy-bridge quota"; para omitir el control a sabiendas: quota.check=false en config/models.json.`, EXIT.quota);
+        {
           quotaState = quotaCheck(cfg.models, sel.group, quotaBefore);
           warnings.push(...quotaState.warnings);
           if (!quotaState.ok) {
@@ -126,6 +179,11 @@ export async function delegate(cfg, opts) {
       if (opts.conversation) {
         if (!UUID_RE.test(opts.conversation)) throw new BridgeError('usage', `--conversation debe ser un UUID: ${opts.conversation}`, EXIT.usage);
         if (!fs.existsSync(path.join(cfg.agyHome, 'conversations', `${opts.conversation}.db`))) throw new BridgeError('conversation_missing', `La conversación ${opts.conversation} no existe en agy (${cfg.agyHome}).`, EXIT.integrity);
+        // Una conversación = una sesión del puente: dos sesiones sobre el mismo ID escribirían a la vez en la
+        // misma base de agy y mezclarían historiales de workspaces distintos.
+        const owner = sessionOwning(cfg, opts.conversation);
+        if (owner) throw new BridgeError('conversation_in_use', `La conversación ${opts.conversation} ya pertenece a la sesión "${owner}". Usa "continue --session ${owner}" o elimínala con "drop".`, EXIT.conflict);
+        warnings.push(`conversación adoptada ${opts.conversation}: no la uses a la vez desde tu Antigravity mientras el puente trabaja`);
       }
       checkQuota();
       const ws = path.join(cfg.workspacesDir, name);
@@ -247,10 +305,23 @@ export async function delegate(cfg, opts) {
       status = 'integrity_error'; exitCode = EXIT.integrity; error = `agy respondió desde otra conversación (${conversationId})`;
     }
 
+    // Modelo: sin evidencia en el log de Gemini del grupo esperado y de la ruta de suscripción, la ejecución
+    // no cuenta como completada (el informe y el parche se conservan para inspección).
+    const labels = log.modelLabels;
+    const fams = labels.map((l) => labelFamily(cfg.models, l));
+    const model_ = {
+      requested: model, tier: sel.tier, group: sel.group, reason: sel.reason, labels, codeAssistRoute: log.usedCodeAssist,
+      familyMatch: fams.some((f) => f?.label === sel.family.label),
+      verified: labels.length > 0 && labels.every(isGeminiLabel) && fams.every((f) => f?.group === sel.group) && log.usedCodeAssist && !log.usedGeminiApi,
+    };
+    if (!model_.verified && status === 'completed') {
+      status = 'model_unverified'; exitCode = EXIT.integrity;
+      error = `el log de agy no prueba que respondiera Gemini del grupo ${cfg.models.groups[sel.group].usageGroup} por la suscripción (etiquetas: ${labels.join(', ') || 'ninguna'}; ruta cloudcode: ${log.usedCodeAssist ? 'sí' : 'no'}; API Gemini: ${log.usedGeminiApi ? 'sí' : 'no'})`;
+    }
+
     let report = null;
     let reportIssues = [];
     let verification = null;
-    let verifyCmd = null;
     if (result && status !== 'integrity_error') {
       ({ report, issues: reportIssues } = extractReport(result));
       const denied = Array.isArray(result.denied_actions) ? result.denied_actions.map((d) => d.display_name ?? d.action ?? '?') : [];
@@ -262,8 +333,7 @@ export async function delegate(cfg, opts) {
       else if (denied.length) warnings.push(`agy denegó: ${denied.join(', ')}`);
     }
     if (report) {
-      if (opts.verify && status === 'completed') verifyCmd = runVerify(opts.verify, session.ws, opts.verifyTimeoutSec ?? 300, env, runDir);
-      verification = verifyReport({ report, ws: session.ws, mode, actualChanges: changes, toolCalls: stream.toolCalls, verifyCmd });
+      verification = verifyReport({ report, ws: session.ws, mode, actualChanges: changes, toolCalls: stream.toolCalls, verifyCmd: null });
       if (reportIssues.length) warnings.push(`informe con defectos de esquema: ${reportIssues.join(', ')}`);
     }
 
@@ -273,19 +343,14 @@ export async function delegate(cfg, opts) {
       status = 'quota_exhausted'; exitCode = EXIT.quota; error = `salida vacía y cuota agotada en ${cfg.models.groups[sel.group].usageGroup}`;
     }
 
-    const labels = log.modelLabels;
-    const fams = labels.map((l) => labelFamily(cfg.models, l));
-    const model_ = {
-      requested: model, tier: sel.tier, group: sel.group, reason: sel.reason, labels, codeAssistRoute: log.usedCodeAssist,
-      familyMatch: fams.some((f) => f?.label === sel.family.label),
-      verified: labels.length > 0 && labels.every(isGeminiLabel) && fams.every((f) => f?.group === sel.group) && log.usedCodeAssist && !log.usedGeminiApi,
-    };
-    if (!model_.verified && status === 'completed') warnings.push('no se pudo verificar en el log que se usó Gemini del grupo esperado vía suscripción');
     if (model_.verified && !model_.familyMatch) warnings.push(`el log muestra ${labels.join(', ')}, distinto de la familia pedida (${sel.family.label})`);
     if (log.toolPermission && log.toolPermission !== profile.settings.toolPermission && status === 'completed') warnings.push(`permiso efectivo inesperado: ${log.toolPermission}`);
     const sandbox = sandboxEnabled(cfg);
-    if (!sandbox) warnings.push(`sandbox no solicitado (config): Auto puede activarlo por su cuenta (documentación de agy), así que el aislamiento real no está garantizado en ningún sentido${log.sandbox ? ' (el log indica que se activó)' : ''}${session.links?.length ? `; --link ${session.links.join(', ')} es escribible y apunta al original` : ''}`);
-    else if (logText && !log.sandbox && status === 'completed') warnings.push('se pidió sandbox pero el log de agy no confirma que se activara');
+    if (!sandbox) warnings.push(`sandbox no solicitado (config): Auto puede activarlo por su cuenta (documentación de agy), así que el aislamiento real no está garantizado en ningún sentido${log.sandbox ? ' (el log indica que se activó)' : ''}`);
+    // La copia no protege lo enlazado: la unión está dentro del workspace (Auto escribe ahí sin preguntar) y apunta
+    // al original; esos cambios no salen en el parche ni en la huella.
+    if (session.links?.length) warnings.push(`--link ${session.links.join(', ')}: unión ESCRIBIBLE al original, fuera de la protección de la copia; sus cambios no aparecen en el parche`);
+    if (sandbox && logText && !log.sandbox && status === 'completed') warnings.push('se pidió sandbox pero el log de agy no confirma que se activara');
 
     // Persistir la conversación aunque el turno falle, para poder retomarla explícitamente.
     if (!resuming && conversationId && UUID_RE.test(conversationId)) session.conversationId = conversationId;
@@ -293,7 +358,7 @@ export async function delegate(cfg, opts) {
     session.badStreak = (status !== 'completed' || verification?.verdict === 'unsupported') ? (session.badStreak ?? 0) + 1 : 0;
     if (opts.model || opts.tier || sel.reason.startsWith('fallback')) Object.assign(session, { model: sel.model, tier: sel.tier, modelReason: sel.reason });
     session.lastRunId = runId;
-    if (verifyCmd) session.lastVerify = { command: verifyCmd.command, exitCode: verifyCmd.exitCode, tail: excerpt(verifyCmd.tail, 1200) };
+    session.lastVerify = null; // la verificación anterior ya no describe el código de este turno
     session.updatedAt = new Date().toISOString();
     saveSession(cfg, session);
 
@@ -304,7 +369,7 @@ export async function delegate(cfg, opts) {
       wallMs: res.wallMs, exitCode: res.exitCode, abortReason: res.abortReason ?? null,
       quota: quotaBefore ? { before: quotaBefore, after: quotaAfter, delta, state: quotaState } : null, snapshotOmitted: session.snapshot.omitted,
       agyReported: result ? { status: result.status, finished_reason: result.finished_reason ?? null, duration_seconds: result.duration_seconds ?? null, num_turns: result.num_turns ?? null, usage: result.usage ?? null } : null,
-      toolCallCount: stream.toolCalls.length, toolCalls: stream.toolCalls, streamEvents: stream.events, report, reportIssues, verification, verifyCmd,
+      toolCallCount: stream.toolCalls.length, toolCalls: stream.toolCalls, streamEvents: stream.events, report, reportIssues, verification, verifyCmd: null,
       changes: { files: changes.files, stat: changes.stat, turnPatch: changes.turnPatch, cumulativePatch: patch },
       patch, applyHint: patch && session.gitPrefix ? `git -C "${session.gitPrefix.top}" apply --3way ${session.gitPrefix.prefix ? `--directory="${session.gitPrefix.prefix.replace(/\/$/, '')}" ` : ''}"${patch}"` : null,
       stderrTail: excerpt(res.stderr.slice(-2000), 2000), promptChars: prompt.length,
@@ -318,7 +383,7 @@ export async function delegate(cfg, opts) {
       type: 'run', runId, session: name, turn, mode, kind: opts.kind ?? session.kind ?? null, model, tier: sel.tier, group: sel.group, modelVerified: model_.verified, modelLabels: labels, quotaDelta: delta,
       conversationId, newConversation: !resuming, status, verdict: verification?.verdict ?? null,
       findings: verification?.counts.findings ?? 0, corroborated: verification?.counts.corroborated ?? 0,
-      changedFiles: changes.files.length, verifyExit: verifyCmd?.exitCode ?? null, wallMs: res.wallMs,
+      changedFiles: changes.files.length, verifyExit: null, wallMs: res.wallMs,
       agyUsage: result?.usage ?? null, promptChars: prompt.length, compactChars: compact.length, toolCalls: stream.toolCalls.length,
       warnings: warnings.length, outcome: null,
     });

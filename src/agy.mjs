@@ -116,6 +116,8 @@ export function parseAgyLog(text) {
 
 export const isGeminiLabel = (label) => /^Gemini\b/i.test(label);
 
+const EXIT_CODE_RE = /Command exited with code (-?\d+)\./;
+
 // Lee la salida stream-json: eventos NDJSON y un evento final de resultado.
 export function parseStream(text) {
   const events = [];
@@ -142,8 +144,11 @@ export function parseStream(text) {
       // Real: step_update.{step_index, state: ACTIVE|DONE|ERROR, tool_info:{name, parameters, error}}.
       const key = o.step_index ?? o.step_id ?? o.id ?? `${name}:${JSON.stringify(params)}`;
       const prev = calls.get(key);
+      const rawOutput = ti.output ?? ti.result;
+      const parsedExit = name === 'run_command' && typeof rawOutput === 'string' ? rawOutput.match(EXIT_CODE_RE) : null;
       calls.set(key, {
-        name, params, output: excerpt(ti.output ?? ti.result ?? prev?.output, 600),
+        name, params, output: rawOutput != null ? excerpt(rawOutput, 600) : (prev?.output ?? null),
+        exitCode: parsedExit ? Number(parsedExit[1]) : (prev?.exitCode ?? null),
         status: o.state ?? ti.status ?? o.status ?? prev?.status ?? null, error: ti.error?.message ? excerpt(ti.error.message, 300) : (prev?.error ?? null),
       });
     }

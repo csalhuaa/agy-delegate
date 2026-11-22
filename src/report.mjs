@@ -98,6 +98,7 @@ export function checkEvidence(ws, ev) {
 }
 
 const OK_EVIDENCE = new Set(['verified', 'verified_elsewhere']);
+const OK_CMD = new Set(['observed', 'unknown', 'n/a']);
 
 export function verifyReport({ report, ws, mode, actualChanges, toolCalls, verifyCmd }) {
   const findings = report.findings.map((f, i) => {
@@ -115,15 +116,34 @@ export function verifyReport({ report, ws, mode, actualChanges, toolCalls, verif
   };
 
   // ¿Se observaron en el stream de agy los comandos que el agente dice haber ejecutado?
-  // Un comando denegado o fallido en agy (state ERROR) no cuenta como ejecutado.
-  const observed = toolCalls.filter((c) => c.status !== 'ERROR').map((c) => norm(JSON.stringify(c.params ?? '')));
-  const matchCmd = (cmd) => {
-    if (!toolCalls.length) return 'unknown';
+  // Solo cuentan como terminadas las llamadas en DONE (o sin estado, formatos antiguos).
+  const indexed = toolCalls.map((call) => ({ call, text: norm(JSON.stringify(call.params ?? '')) }));
+  const isDone = (c) => c.status == null || c.status === 'DONE';
+  const matchCmd = (cmd, checkExit) => {
+    if (!toolCalls.length) return { check: 'unknown', observedExit: null };
     const n = norm(cmd);
-    return observed.some((o) => o.includes(n) || o.includes(JSON.stringify(n).slice(1, -1))) ? 'observed' : 'not_observed';
+    const esc = JSON.stringify(n).slice(1, -1);
+    const matches = indexed.filter((x) => x.text.includes(n) || x.text.includes(esc)).map((x) => x.call);
+    if (!matches.length) return { check: 'not_observed', observedExit: null };
+    const done = matches.filter(isDone);
+    if (done.length) {
+      const last = done.at(-1);
+      const exit = typeof last.exitCode === 'number' ? last.exitCode : null;
+      const ok = exit == null || checkExit(exit);
+      return { check: ok ? 'observed' : 'exit_mismatch', observedExit: exit };
+    }
+    const last = matches.at(-1);
+    return { check: last.status === 'ERROR' ? 'failed_in_agy' : 'started_only', observedExit: null };
   };
-  const commands = report.commands_run.map((c) => ({ command: c.command, claimedExit: c.exit_code, check: matchCmd(c.command) }));
-  const tests = report.tests.map((t) => ({ command: t.command, claimedResult: t.result, check: t.result === 'not_run' ? 'n/a' : matchCmd(t.command) }));
+  const commands = report.commands_run.map((c) => {
+    const m = matchCmd(c.command, (exit) => c.exit_code == null || exit === c.exit_code);
+    return { command: c.command, claimedExit: c.exit_code, observedExit: m.observedExit, check: m.check };
+  });
+  const tests = report.tests.map((t) => {
+    if (t.result === 'not_run') return { command: t.command, claimedResult: t.result, observedExit: null, check: 'n/a' };
+    const m = matchCmd(t.command, (exit) => (t.result === 'passed' ? exit === 0 : t.result === 'failed' ? exit !== 0 : true));
+    return { command: t.command, claimedResult: t.result, observedExit: m.observedExit, check: m.check };
+  });
 
   const corroborated = findings.filter((f) => f.status === 'corroborated').length;
   const problems = [];
@@ -131,17 +151,23 @@ export function verifyReport({ report, ws, mode, actualChanges, toolCalls, verif
   if (changes.readOnlyViolation) problems.push('el agente modificó archivos en modo lectura (solo en el snapshot)');
   if (changes.claimedNotMade.length) problems.push(`cambios declarados pero inexistentes: ${changes.claimedNotMade.join(', ')}`);
   if (changes.madeNotClaimed.length && mode === 'write') problems.push(`cambios no declarados: ${changes.madeNotClaimed.join(', ')}`);
-  const notObserved = [...commands, ...tests].filter((c) => c.check === 'not_observed');
-  if (notObserved.length) problems.push(`${notObserved.length} comando(s)/prueba(s) declarados pero no observados en agy`);
+  const badCmds = [...commands, ...tests].filter((c) => !OK_CMD.has(c.check));
+  if (badCmds.length) {
+    const byType = new Map();
+    for (const c of badCmds) byType.set(c.check, (byType.get(c.check) ?? 0) + 1);
+    const detail = [...byType.entries()].map(([k, n]) => `${n} ${k}`).join(', ');
+    problems.push(`${badCmds.length} comando(s)/prueba(s) declarados con problemas (${detail})`);
+  }
   if (verifyCmd && verifyCmd.exitCode !== 0) problems.push(`verificación falló: ${verifyCmd.command} (exit ${verifyCmd.exitCode})`);
 
-  const hasSupport = corroborated > 0 || (mode === 'write' && actual.size > 0 && verifyCmd?.exitCode === 0);
+  // Escritura con cambios aún sin `verify`: pendiente (partial), no "sin respaldo"; así no cuenta como turno fallido.
+  const hasSupport = corroborated > 0 || (mode === 'write' && actual.size > 0 && (!verifyCmd || verifyCmd.exitCode === 0));
   let verdict;
   if (!hasSupport) verdict = 'unsupported';
   else if (problems.length || report.status !== 'completed') verdict = 'partial';
   else if (mode === 'write' && !verifyCmd) verdict = 'partial';
   else verdict = 'corroborated';
-  if (mode === 'write' && !verifyCmd) problems.push('cambios sin comando de verificación (--verify)');
+  if (mode === 'write' && !verifyCmd) problems.push('cambios aún sin verificar: revisa el parche y ejecuta agy-bridge verify');
 
   return { verdict, problems, findings, changes, commands, tests, counts: { findings: findings.length, corroborated } };
 }
@@ -178,7 +204,7 @@ export function renderCompact(run) {
   if (ch.actual.length) L.push(`cambios reales (git): ${ch.actual.length} archivo(s) ${ch.stat ? `[${ch.stat}]` : ''} → parche: ${run.patch ?? '-'}`);
   else L.push('cambios reales (git): ninguno');
   const cmdObs = [...v.commands, ...v.tests];
-  if (cmdObs.length) L.push(`comandos/pruebas declarados: ${cmdObs.map((c) => `${clip(c.command, 50)} [${c.claimedResult ?? `exit ${c.claimedExit}`}; ${c.check}]`).join('; ')}`);
+  if (cmdObs.length) L.push(`comandos/pruebas declarados: ${cmdObs.map((c) => `${clip(c.command, 50)} [${c.claimedResult ?? `exit ${c.claimedExit}`}; ${c.check}${c.check === 'exit_mismatch' && c.observedExit != null ? ` (exit ${c.observedExit})` : ''}]`).join('; ')}`);
   L.push(`herramientas observadas en agy: ${run.toolCallCount}`);
   if (run.verifyCmd) L.push(`verificación local: \`${run.verifyCmd.command}\` → exit ${run.verifyCmd.exitCode}${run.verifyCmd.exitCode === 0 ? ' ✓' : ' ✗'}`);
   if (v.problems.length) L.push(`problemas: ${v.problems.join(' | ')}`);

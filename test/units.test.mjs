@@ -1,8 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseAgyLog, parseStream } from '../src/agy.mjs';
-import { extractReport } from '../src/report.mjs';
-import { denyReason } from '../src/snapshot.mjs';
+import { extractReport, verifyReport, renderCompact } from '../src/report.mjs';
+import { denyReason, fingerprint, diffFingerprints, git } from '../src/snapshot.mjs';
 import { sanitizedEnv } from '../src/config.mjs';
 
 // Líneas copiadas de un log real de agy 1.5.14 (ejecución -p reanudando una conversación).
@@ -111,4 +115,159 @@ test('salida real exitosa (Auto, Neon): structured_output, herramientas y uso', 
   assert.ok(s.toolCalls.every((c) => c.status === 'DONE'));
   assert.ok(s.toolCalls.some((c) => c.name === 'run_command' && /node --test/.test(c.params.CommandLine)));
   assert.equal(s.result.usage.total_tokens, 28226);
+});
+
+test('fingerprint detecta cambios de contenido con igual tamaño y mtime', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agyb-fp-'));
+  // Fechas fijas en segundos enteros: con objetos Date, utimes pierde la fracción de ms en Windows.
+  const T = 1_700_000_000;
+  try {
+    // Repo propio para aislar de .git/info/exclude del workspace padre (que ignora .agy-bridge/).
+    git(dir, ['init', '-q']);
+    const file = path.join(dir, 'app.js');
+    fs.writeFileSync(file, 'export const f = (a, b) => a - b;\n');
+    const big = path.join(dir, 'big.bin');
+    const rawBig = Buffer.alloc(150 * 1024, 0x41);
+    fs.writeFileSync(big, rawBig);
+    fs.utimesSync(file, T, T);
+    fs.utimesSync(big, T, T);
+
+    const fp1 = fingerprint(dir);
+    assert.match(fp1.entries['app.js'] ?? '', /^\d+:[0-9a-f]{64}$/);
+    assert.match(fp1.entries['big.bin'] ?? '', /^\d+:[0-9a-f]{64}$/);
+    const fp1Again = fingerprint(dir);
+    assert.equal(fp1.hash, fp1Again.hash);
+    assert.deepEqual(diffFingerprints(fp1, fp1Again).changed, []);
+
+    // Cambiar contenido conservando tamaño y mtime exactos.
+    const st = fs.statSync(file);
+    fs.writeFileSync(file, 'export const f = (a, b) => a + b;\n');
+    fs.utimesSync(file, T, T);
+    const stAfter = fs.statSync(file);
+    assert.equal(stAfter.size, st.size);
+    assert.equal(Math.trunc(stAfter.mtimeMs), Math.trunc(st.mtimeMs));
+
+    const fp2 = fingerprint(dir);
+    assert.notEqual(fp2.hash, fp1.hash);
+    assert.deepEqual(diffFingerprints(fp1, fp2).changed, ['app.js']);
+
+    // Cambio en bloque posterior (> 64 KB) conservando tamaño y mtime.
+    rawBig[120 * 1024] = 0x42;
+    fs.writeFileSync(big, rawBig);
+    fs.utimesSync(big, T, T);
+
+    const fp3 = fingerprint(dir);
+    assert.notEqual(fp3.hash, fp2.hash);
+    assert.deepEqual(diffFingerprints(fp2, fp3).changed, ['big.bin']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('parseStream extrae exitCode real de run_command antes de recortar el output', () => {
+  const realOk = parseStream(fs.readFileSync(new URL('./fixtures/real-stream-auto-ok-1.5.14.jsonl', import.meta.url), 'utf8'));
+  const runs = realOk.toolCalls.filter((c) => c.name === 'run_command');
+  assert.equal(runs.length, 2);
+  assert.equal(runs[0].exitCode, 0);
+  assert.equal(runs[1].exitCode, 1);
+  assert.ok(realOk.toolCalls.filter((c) => c.name === 'read_file').every((c) => c.exitCode === null));
+
+  const realDenied = parseStream(fs.readFileSync(new URL('./fixtures/real-stream-denied-1.5.14.jsonl', import.meta.url), 'utf8'));
+  assert.equal(realDenied.toolCalls[0].exitCode, null);
+
+  // El marcador puede quedar más allá del recorte de 600 caracteres y aun así debe extraerse;
+  // una herramienta distinta de run_command no extrae exitCode.
+  const longOutput = `${'x'.repeat(700)}\nCommand exited with code 2.\n`;
+  const synthetic = parseStream([
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 1, state: 'DONE', tool_info: { name: 'run_command', parameters: { CommandLine: 'cmd' }, output: longOutput } } }),
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 2, state: 'DONE', tool_info: { name: 'read_file', parameters: { Path: 'a.txt' }, output: 'Command exited with code 0.' } } }),
+  ].join('\n'));
+  assert.equal(synthetic.toolCalls[0].exitCode, 2);
+  assert.equal(synthetic.toolCalls[0].output.length, 601);
+  assert.equal(synthetic.toolCalls[1].exitCode, null);
+});
+
+test('verifyReport distingue observed, exit_mismatch, started_only, failed_in_agy, not_observed, unknown y n/a', () => {
+  const ws = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const baseReport = {
+    summary: 'resumen',
+    status: 'completed',
+    findings: [{ claim: 'c', confidence: 'high', evidence: [{ path: 'src/agy.mjs', line: 1, quote: 'Ejecución de agy' }] }],
+    changes: [],
+    commands_run: [
+      { command: 'cmd-ok', exit_code: 0 },
+      { command: 'cmd-legacy', exit_code: 0 },
+      { command: 'cmd-retry', exit_code: 0 },
+      { command: 'cmd-mismatch', exit_code: 0 },
+      { command: 'cmd-active', exit_code: 0 },
+      { command: 'cmd-error', exit_code: 0 },
+      { command: 'cmd-missing', exit_code: 0 },
+    ],
+    tests: [
+      { command: 'test-pass-ok', result: 'passed' },
+      { command: 'test-fail-ok', result: 'failed' },
+      { command: 'test-pass-lie', result: 'passed' },
+      { command: 'test-fail-lie', result: 'failed' },
+      { command: 'test-active', result: 'passed' },
+      { command: 'test-error', result: 'passed' },
+      { command: 'test-not-run', result: 'not_run' },
+    ],
+    uncertainties: [],
+    next_steps: [],
+  };
+  const toolCalls = [
+    { name: 'run_command', params: { CommandLine: 'cmd-ok' }, status: 'DONE', exitCode: 0 },
+    { name: 'run_command', params: { CommandLine: 'cmd-legacy' }, status: null, exitCode: null },
+    { name: 'run_command', params: { CommandLine: 'cmd-retry' }, status: 'DONE', exitCode: 1 },
+    { name: 'run_command', params: { CommandLine: 'cmd-retry' }, status: 'DONE', exitCode: 0 },
+    { name: 'run_command', params: { CommandLine: 'cmd-retry' }, status: 'ACTIVE', exitCode: null },
+    { name: 'run_command', params: { CommandLine: 'cmd-mismatch' }, status: 'DONE', exitCode: 1 },
+    { name: 'run_command', params: { CommandLine: 'cmd-active' }, status: 'ACTIVE', exitCode: null },
+    { name: 'run_command', params: { CommandLine: 'cmd-error' }, status: 'ERROR', exitCode: null },
+    { name: 'run_command', params: { CommandLine: 'test-pass-ok' }, status: 'DONE', exitCode: 0 },
+    { name: 'run_command', params: { CommandLine: 'test-fail-ok' }, status: 'DONE', exitCode: 1 },
+    { name: 'run_command', params: { CommandLine: 'test-pass-lie' }, status: 'DONE', exitCode: 1 },
+    { name: 'run_command', params: { CommandLine: 'test-fail-lie' }, status: 'DONE', exitCode: 0 },
+    { name: 'run_command', params: { CommandLine: 'test-active' }, status: 'ACTIVE', exitCode: null },
+    { name: 'run_command', params: { CommandLine: 'test-error' }, status: 'ERROR', exitCode: null },
+  ];
+
+  const v = verifyReport({ report: baseReport, ws, mode: 'read', actualChanges: { files: [], stat: '' }, toolCalls, verifyCmd: null });
+  assert.deepEqual(v.commands.map((c) => c.check), [
+    'observed', 'observed', 'observed', 'exit_mismatch', 'started_only', 'failed_in_agy', 'not_observed',
+  ]);
+  assert.deepEqual(v.tests.map((t) => t.check), [
+    'observed', 'observed', 'exit_mismatch', 'exit_mismatch', 'started_only', 'failed_in_agy', 'n/a',
+  ]);
+  assert.equal(v.verdict, 'partial');
+  assert.equal(v.problems.length, 1);
+  assert.match(v.problems[0], /8 comando\(s\)\/prueba\(s\)/);
+  assert.match(v.problems[0], /3 exit_mismatch/);
+  assert.match(v.problems[0], /2 started_only/);
+  assert.match(v.problems[0], /2 failed_in_agy/);
+  assert.match(v.problems[0], /1 not_observed/);
+
+  // renderCompact expone los nuevos checks en la línea "comandos/pruebas declarados".
+  const compact = renderCompact({
+    runId: 'r1', session: 's', conversationId: 'c', newConversation: true, turn: 1, status: 'completed',
+    wallMs: 1000, model: { requested: 'm', verified: true, labels: ['Gemini 4 Neon (Medium)'], group: 'gemini' },
+    toolCalls, toolCallCount: toolCalls.length, report: baseReport, verification: v, detailsCmd: 'show r1',
+  });
+  const cmdLine = compact.split('\n').find((l) => l.startsWith('comandos/pruebas declarados:'));
+  assert.ok(cmdLine);
+  assert.match(cmdLine, /cmd-mismatch \[exit 0; exit_mismatch \(exit 1\)\]/);
+  assert.match(cmdLine, /cmd-active \[exit 0; started_only\]/);
+  assert.match(cmdLine, /cmd-error \[exit 0; failed_in_agy\]/);
+  assert.match(cmdLine, /cmd-missing \[exit 0; not_observed\]/);
+  assert.match(cmdLine, /test-pass-lie \[passed; exit_mismatch \(exit 1\)\]/);
+
+  // Sin toolCalls: unknown y n/a no generan problemas ni rebajan el veredicto.
+  const vUnknown = verifyReport({
+    report: { ...baseReport, commands_run: [{ command: 'ls', exit_code: 0 }], tests: [{ command: 'npm test', result: 'not_run' }] },
+    ws, mode: 'read', actualChanges: { files: [], stat: '' }, toolCalls: [], verifyCmd: null,
+  });
+  assert.equal(vUnknown.commands[0].check, 'unknown');
+  assert.equal(vUnknown.tests[0].check, 'n/a');
+  assert.deepEqual(vUnknown.problems, []);
+  assert.equal(vUnknown.verdict, 'corroborated');
 });

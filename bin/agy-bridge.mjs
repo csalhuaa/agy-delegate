@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import { loadConfig, sanitizedEnv, ROOT } from '../src/config.mjs';
 import { buildAgySettings } from '../src/permissions.mjs';
-import { delegate, storeUsage } from '../src/delegate.mjs';
+import { delegate, storeUsage, verifySession } from '../src/delegate.mjs';
 import { killTree, isAlive } from '../src/agy.mjs';
 import { queryUsage, quotaCheck, pct } from '../src/models.mjs';
 import { BridgeError, EXIT, readJson, loadSession, readLock, readLedger, appendLedger, checkName } from '../src/store.mjs';
@@ -16,11 +16,13 @@ const HELP = `agy-bridge — delega tareas a Antigravity (Gemini) sobre una copi
 
   start    --repo DIR (--task TEXTO | --task-file F|-) [--session N] [--mode read|write]
            [--kind ETIQUETA] [--tier light|standard|deep|argon] [--model ID] [--allow-argon]
-           [--timeout S] [--verify "CMD"] [--conversation ID]
+           [--timeout S] [--conversation ID]
            (--conversation: adopta una conversación existente de agy, p. ej. creada en tu Antigravity)
            [--exclude RUTA]... [--link node_modules]...         nueva conversación
   continue --session N (--task ... | --task-file ...) [--refresh | --allow-stale]
-           [--verify "CMD"] [--timeout S] [--force-turn]       reanuda EXACTAMENTE esa conversación
+           [--timeout S] [--force-turn]                       reanuda EXACTAMENTE esa conversación
+  verify   --session N --cmd "CMD" [--verify-timeout S]    tras REVISAR el parche: ejecuta CMD en el workspace
+           (nativo, sin sandbox; solo si el workspace es idéntico al parche); el resultado va al próximo continue
   show     RUN_ID [--section summary|findings|changes|commands|uncertainties|next|patch|raw|prompt]
   outcome  RUN_ID --result accepted|rework|rejected [--note TEXTO]
   quota    estado de cuota por grupo (agy -p /usage, sin gastar cuota)
@@ -33,7 +35,7 @@ Códigos de salida: 0 ok · 1 error · 2 uso · 3 agy · 4 timeout · 5 cancelad
 
 const OPTIONS = {
   repo: { type: 'string' }, task: { type: 'string' }, 'task-file': { type: 'string' }, session: { type: 'string' },
-  mode: { type: 'string' }, model: { type: 'string' }, tier: { type: 'string' }, 'allow-argon': { type: 'boolean' }, timeout: { type: 'string' }, verify: { type: 'string' },
+  mode: { type: 'string' }, model: { type: 'string' }, tier: { type: 'string' }, 'allow-argon': { type: 'boolean' }, timeout: { type: 'string' }, verify: { type: 'string' }, cmd: { type: 'string' },
   'verify-timeout': { type: 'string' }, kind: { type: 'string' }, exclude: { type: 'string', multiple: true },
   link: { type: 'string', multiple: true }, conversation: { type: 'string' }, refresh: { type: 'boolean' }, 'allow-stale': { type: 'boolean' },
   'force-turn': { type: 'boolean' }, section: { type: 'string' }, result: { type: 'string' }, note: { type: 'string' },
@@ -199,11 +201,16 @@ async function main(argv) {
       process.on('SIGBREAK', onSig);
       const { exitCode, compact, run } = await delegate(cfg, {
         action: cmd, session: values.session, repo: values.repo, task: readTask(values), mode: values.mode, model: values.model,
-        timeoutSec: num(values.timeout, 'timeout'), verify: values.verify, verifyTimeoutSec: num(values['verify-timeout'], 'verify-timeout'),
+        timeoutSec: num(values.timeout, 'timeout'), verify: values.verify,
         kind: values.kind, tier: values.tier, allowArgon: values['allow-argon'], refresh: values.refresh, allowStale: values['allow-stale'], forceTurn: values['force-turn'],
         excludes: values.exclude, links: values.link, conversation: values.conversation, onCancelHook: (fn) => { cancel = fn; },
       });
       console.log(values.json ? JSON.stringify({ exitCode, runId: run.runId, status: run.status, verdict: run.verification?.verdict ?? null }) : compact);
+      return exitCode;
+    }
+    case 'verify': {
+      const { exitCode, text } = verifySession(cfg, { session: values.session, command: values.cmd, timeoutSec: num(values['verify-timeout'], 'verify-timeout') });
+      console.log(text);
       return exitCode;
     }
     case 'show': console.log(show(cfg, positionals[0], values.section)); return EXIT.ok;

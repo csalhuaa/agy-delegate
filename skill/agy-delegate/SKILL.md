@@ -39,11 +39,12 @@ EOF
   justificado o `--allow-argon` si el usuario lo autorizó y no queda cuota del grupo principal. Nunca Claude/GPT.
 - Investigación (por defecto, `--mode read`): Gemini puede ejecutar el código y las pruebas, pero no debe
   modificar el repo.
-- Implementación: `--mode write --kind impl --verify "<comando de pruebas>"`. `--verify` lo ejecuta el puente,
-  sin sandbox y a velocidad nativa: pon ahí la suite pesada; su resultado vuelve a Gemini si continúas.
-  Escribe tú un comando fijo del proyecto (nunca uno sugerido por Gemini). Ten en cuenta que ejecuta código que
-  Gemini pudo cambiar; en `continue`, repite `--verify` solo después de mirar el parche anterior.
-  Si las pruebas necesitan dependencias no versionadas: `--link node_modules`.
+- Implementación: `--mode write --kind impl`. Gemini prueba dentro de su sandbox; la suite completa la ejecuta
+  el puente **después de que revises el parche**: `$B verify --session <nombre> --cmd "<comando de pruebas>"`
+  (nativo, sin sandbox; solo corre si el workspace es idéntico al parche revisado). Escribe tú un comando fijo
+  del proyecto, nunca uno sugerido por Gemini. Si falla, su salida llega a Gemini en el siguiente `continue`.
+  `--link node_modules` solo si las pruebas lo necesitan: es una unión escribible al original, fuera de la
+  protección de la copia.
 - Duración: investigaciones en primer plano (timeout 540 s). Implementaciones o tareas largas con
   `run_in_background` y `--timeout 1200`; sigue con otra cosa mientras tanto.
 - Seguimiento en la misma conversación: `$B continue --session <nombre> --task-file - <<'EOF' … EOF`.
@@ -55,18 +56,20 @@ EOF
 - `[✓]` = la cita existe en el archivo (lo comprobó el puente); `[✗]` = afirmación sin respaldo: no la uses sin
   verificarla tú. `observed` = el comando consta en lo que agy ejecutó. `corroborated` ≠ correcto.
 - Investigación: lee las 1-3 citas clave antes de actuar sobre ellas. No repitas la investigación entera.
-- Implementación: revisa el parche completo (`$B show <RUN_ID> --section patch`), confirma `verificación local
-  … exit 0 ✓`, aplícalo con el `applyHint` de `--section changes` y ejecuta las pruebas del proyecto en el
-  original si el cambio es arriesgado. Si no te convence: `continue` con instrucciones concretas, como máximo
-  una vez; después hazlo tú.
+- Implementación: revisa el parche completo (`$B show <RUN_ID> --section patch`); si es razonable, ejecuta
+  `$B verify`; con `exit 0 ✓`, aplícalo con el `applyHint` de `--section changes`. Si el parche o las pruebas no
+  te convencen: `continue` con instrucciones concretas, como máximo una vez; después hazlo tú.
 - Detalles bajo demanda: `$B show <RUN_ID> --section findings|changes|commands|uncertainties|next|patch`.
 
 ## Fallos
 - Exit ≠ 0: la delegación falló; sigue tú. No reintentes más de una vez.
 - Exit 3 `permission_denied`: Gemini intentó algo destructivo o fuera del repo y agy lo denegó; replantea el
   encargo o hazlo tú.
-- Exit 9 (cuota): no cambies de modelo ni grupo por tu cuenta; hazlo tú o informa al usuario.
-- Exit 8 (integridad: conversación o modelo inesperados): no lo ignores; informa al usuario.
+- Exit 9 (cuota agotada o no consultable): no cambies de modelo ni grupo por tu cuenta; hazlo tú o informa al
+  usuario.
+- Exit 8 (integridad: conversación o modelo inesperados, `model_unverified`, workspace distinto del parche): no
+  lo ignores ni uses el resultado como verificado; informa al usuario.
+- Exit 6 con `conversation_in_use`: esa conversación ya es de otra sesión; usa `continue` sobre ella.
 
 ## Cerrar el ciclo (obligatorio)
 Tras usar el resultado: `$B outcome <RUN_ID> --result accepted|rework|rejected --note "<por qué>"`.
@@ -75,4 +78,4 @@ importante; `rejected` = no sirvió. Es la base para decidir qué delegar en el 
 
 ## Alcance inicial (hasta validar implementaciones reales)
 Mientras `$B stats` no muestre implementaciones (`· write ·`) aceptadas, delega cambios pequeños o medianos y
-acotados a un área, siempre con `--verify`, y revisa el parche entero antes de aplicarlo.
+acotados a un área, siempre con `$B verify`, y revisa el parche entero antes de aplicarlo.

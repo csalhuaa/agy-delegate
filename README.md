@@ -12,7 +12,7 @@ Claude ──(Bash)──> bin/agy-bridge.mjs ──> agy -p … --settings <ses
                         │                ruta de suscripción, conversación, workspace
                         │  stream-json ─> informe (structured_output) + herramientas ejecutadas
                         ▼
-   verificación determinista (citas en archivos, git diff, comandos observados, --verify)
+   verificación determinista (citas en archivos, git diff, comandos observados, `verify` tras revisar)
                         ▼
    resumen compacto (stdout) + detalles bajo demanda (.state/runs/<id>/) + ledger.jsonl
 ```
@@ -55,7 +55,9 @@ Claude ──(Bash)──> bin/agy-bridge.mjs ──> agy -p … --settings <ses
   la API de Gemini; se eliminan del entorno `GEMINI_API_KEY`, `AGY_ADC_AUTH`, etc.
 - **Afirmación ≠ evidencia.** Hallazgos: cita literal comprobada en el archivo. Cambios: git diff real. Comandos y
   pruebas: cruzados con las herramientas que agy ejecutó (un comando denegado no cuenta). Pruebas aprobadas con
-  garantía: `--verify`, ejecutado por el puente. `outcome` cierra el ciclo en el ledger.
+  garantía: `verify`, ejecutado por el puente tras revisar el parche. Sin evidencia en el log de Gemini del grupo
+  esperado por la ruta de suscripción, la ejecución queda `model_unverified` (exit 8), no `completed`.
+  `outcome` cierra el ciclo en el ledger.
 
 ### Simplificado o descartado (y por qué)
 - **Lista propia de comandos permitidos y `--allow-cmd`** (36 reglas): sustituidas por Auto nativo. Restringían
@@ -83,13 +85,13 @@ compilar-probar el coste crece con cada comando, que es lo que notas en tu uso h
 Decisión V1:
 - **Sandbox activado por defecto, como interruptor único** (`config/profiles.json` → `sandbox.enabled`, o
   `AGY_BRIDGE_SANDBOX=0` para una sesión). El log de agy confirma si se activó y el resumen avisa si no.
-- **Verificación pesada fuera del agente:** `--verify` la ejecuta el puente sin sandbox y a velocidad nativa; su
-  resultado entra en el prompt del siguiente `continue`. Gemini ejecuta pruebas focalizadas; la suite completa,
-  el puente. El comando solo puede venir de `--verify` en la línea de comandos (lo escribe Claude o tú; nunca se
-  toma del informe de Gemini ni se repite solo en `continue`). Pero lo que ejecuta (tests, scripts de
-  `package.json`, Makefile…) es código de la copia, que Gemini pudo modificar, y corre sin sandbox con tus
-  permisos y el entorno saneado. Equivale a aplicar el parche y lanzar las pruebas sin revisarlo antes; en repos
-  propios es razonable. Si no quieres asumirlo, omite `--verify`.
+- **Verificación pesada fuera del agente, después de revisar:** `agy-bridge verify --session N --cmd "CMD"`.
+  El puente la ejecuta a velocidad nativa, sin sandbox, solo si el workspace coincide exactamente con el último
+  parche capturado (`git status` limpio), es decir, con lo que se revisó. Su resultado entra en el prompt del
+  siguiente `continue` (una sola vez). El comando lo escribe Claude o tú; nunca se toma del informe de Gemini.
+  Lo que ejecuta (tests, scripts de `package.json`…) es código que Gemini pudo modificar: por eso el turno ya no
+  ejecuta nada por su cuenta (`--verify` en start/continue se rechaza) y revisar el parche va primero.
+  Si la verificación deja archivos nuevos en el workspace, se avisa: no forman parte del parche.
 - **Qué pierdes con `enabled: false`** (más rápido, como tu Antigravity habitual): los comandos de Gemini corren
   como tú y pueden escribir fuera de la copia (incluido el repo original o lo enlazado con `--link`), leer
   credenciales con la shell (las reglas deny solo cubren las herramientas de archivo) y usar la red sin el proxy.
@@ -117,7 +119,7 @@ Tras instalar, abre una sesión nueva de Claude Code. Claude decide cuándo dele
 costaría muchas llamadas o lecturas, autocontenido y barato de verificar; nada trivial ni dependiente de
 decisiones del usuario. Lo anuncia en una línea, verifica en proporción al riesgo y registra `outcome`. Para una
 sesión sin delegación basta con decírselo ("no delegues"); para desactivarla del todo, `skill uninstall`.
-Implementaciones: alcance inicial limitado (cambios acotados, siempre con `--verify` y revisión completa del parche)
+Implementaciones: alcance inicial limitado (cambios acotados, revisión completa del parche y después `verify`)
 hasta que `stats` muestre implementaciones aceptadas.
 
 ## Modelos y cuota
@@ -142,7 +144,7 @@ Selección (`config/models.json`, editable): `--model` > `--tier` > tabla `kinds
 
 Hydrogen sigue disponible con `--model`. Orchestrator excluido (reparte entre modelos; no verificable).
 Antes de cada turno se consulta `/usage`: bajo umbral (semanal < 10 %, 5 h < 5 %) se bloquea (exit 9) antes de
-crear nada; nunca se cambia de grupo en silencio. Después se vuelve a consultar y el ledger guarda el **consumo
+crear nada; si `/usage` falla, también se bloquea (exit 9; `quota.check=false` lo omite a sabiendas); nunca se cambia de grupo en silencio. Después se vuelve a consultar y el ledger guarda el **consumo
 medido** (aprox.: incluye cualquier uso simultáneo de la cuenta). `stats` agrupa por kind · modo · modelo con
 corroboración, `outcome` y cuota: es la base para ajustar la tabla con datos.
 
@@ -163,6 +165,13 @@ deny cargadas, modelo `Gemini 4 Neon (Medium)` por `cloudcode-pa`; el informe ll
 (fixtures en `test/fixtures/`). Gemini encontró los dos bugs sembrados, los confirmó ejecutando el código y las
 pruebas, y propuso la corrección mínima correcta.
 
+4.ª (2026-11-22, el puente mejorándose a sí mismo): Neon High corrigió la huella por contenido y los estados de
+herramientas (`exit_mismatch`, `started_only`, `failed_in_agy`) sobre un clon congelado. Código correcto,
+integrado tal cual. Su prueba de huella falló en el sandbox y en Windows y la retoqué (`accepted` con nota).
+Coste alto: 186 639 tokens, 471 s, 4,79 pp de la ventana de 5 h y 1,37 pp de la semanal (36 herramientas, muchas
+iteraciones por no poder ejecutar su prueba). Conclusión: delegar tareas pequeñas sale caro; reservarlo para
+trabajo que a Claude le costaría bastante más.
+
 ## Uso
 
 ```powershell
@@ -171,13 +180,16 @@ node bin/agy-bridge.mjs quota
 node bin/agy-bridge.mjs start --repo D:\proyecto --session auth-bug --kind bug-hunt --task "…"
 node bin/agy-bridge.mjs start --repo D:\proyecto --session retoma --conversation <ID-de-agy> --task "…"
 node bin/agy-bridge.mjs continue --session auth-bug --task "Profundiza en F2"
-node bin/agy-bridge.mjs start --repo D:\proyecto --mode write --kind impl --verify "npm test" --task "…"
+node bin/agy-bridge.mjs start --repo D:\proyecto --session fix --mode write --kind impl --task "…"
+node bin/agy-bridge.mjs show <RUN_ID> --section patch      # revisar primero
+node bin/agy-bridge.mjs verify --session fix --cmd "npm test"
 node bin/agy-bridge.mjs show <RUN_ID> --section findings   # summary|findings|changes|commands|uncertainties|next|patch|prompt|raw
 node bin/agy-bridge.mjs outcome <RUN_ID> --result accepted --note "…"
 node bin/agy-bridge.mjs stats
 ```
 Escritura: el parche se aplica con el `applyHint` de `show --section changes` (`--link node_modules` si las
-pruebas necesitan dependencias; la unión es escribible y expone ese directorio del original).
+pruebas necesitan dependencias: la unión es escribible, está dentro del workspace y apunta al original, así que
+queda fuera de la protección de la copia y sus cambios no salen en el parche; el resumen lo avisa siempre).
 
 Códigos de salida: 0 ok · 2 uso · 3 agy (incl. `permission_denied`) · 4 timeout · 5 cancelado · 6 sesión ocupada ·
 7 salida inválida · 8 integridad · 9 cuota. Turnos: tope de seguridad 12; 2 turnos seguidos fallidos o sin
@@ -187,15 +199,14 @@ respaldo bloquean el siguiente (`rework_loop`); `--force-turn` lo salta.
 - Auto puede leer fuera del workspace (salvo las rutas denegadas), p. ej. otros proyectos; el puente **señala**
   toda ruta externa usada. El sandbox de comandos bloquea `AppData\Roaming` y `.git-credentials`.
 - Lo que el revisor de Auto retiene termina el turno (`permission_denied`); se ve en el resumen con el stderr.
-- Adoptar una conversación abierta a la vez en tu Antigravity puede intercalar turnos: no lo hagas en paralelo.
-- Modo escritura con Auto y `--verify`: cubierto por pruebas simuladas, sin ejecución real todavía.
+- Una conversación pertenece a una sola sesión del puente (adoptarla desde otra da `conversation_in_use`). El
+  puente no puede detectar si la tienes abierta a la vez en tu Antigravity: no lo hagas en paralelo.
 - La copia no incluye historial git ni archivos ignorados; copiar repos grandes cuesta segundos.
 - Los logs de agy (`.state/runs/*/agy.log`) contienen tu correo: no compartirlos.
 
 ## Pendiente
-1. Validado en la 3.ª ejecución: Auto edita en headless sin denegaciones, `--verify` funciona y el parche aplica. El
-   `continue` con el resultado de `--verify` solo está probado con el agy simulado, porque no hizo falta en la
-   ejecución real. Para su primer uso real basta la revisión normal del parche.
+1. Validado en la 3.ª ejecución: Auto edita en headless sin denegaciones y el parche aplica (entonces con el antiguo
+   `--verify`, hoy `verify` tras revisar).
 2. Sandbox desactivado: ver la limitación en «Rendimiento y sandbox». Antes de usar `enabled: false` hay que hacer
    una ejecución real para saber si Auto lo reactiva.
 3. Con ~20-30 ejecuciones registradas, ajustar `config/models.json` por kind con `stats`.

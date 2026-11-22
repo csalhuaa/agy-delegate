@@ -268,6 +268,17 @@ describe('permisos, modelo e integridad', () => {
     assert.match(r.out, /non_gemini_model/);
   });
 
+  test('sin evidencia del modelo en el log: no cuenta como completada (exit 8), conserva el informe', () => {
+    const sb = sandbox();
+    const r = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { FAKE_AGY_LABEL: '', FAKE_AGY_REPORT: goodReport() });
+    assert.equal(r.code, 8, r.out + r.err);
+    assert.match(r.out, /estado: model_unverified/);
+    const run = lastRun(sb);
+    assert.equal(run.model.verified, false);
+    assert.ok(run.report, 'el informe queda para inspección');
+    assert.equal(ledger(sb).at(-1).status, 'model_unverified');
+  });
+
   test('permiso efectivo distinto del solicitado: abortado pronto', () => {
     const sb = sandbox();
     const t0 = Date.now();
@@ -329,12 +340,17 @@ describe('modo escritura', () => {
   test('cambios capturados por git, verificación local y parche aplicable', () => {
     const sb = sandbox();
     const rep = goodReport({ changes: [{ path: 'src/app.js', description: 'usar suma' }], findings: [] });
-    const r = cli(sb, ['start', '--repo', sb.repo, '--mode', 'write', '--task', 'arregla sum', '--verify', `"${process.execPath}" -e "process.exit(0)"`], {
+    const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'w', '--mode', 'write', '--task', 'arregla sum'], {
       FAKE_AGY_WRITE: JSON.stringify({ 'src/app.js': 'export function sum(a, b) {\n  return a + b;\n}\n' }), FAKE_AGY_REPORT: rep,
     });
     assert.equal(r.code, 0, r.err + r.out);
-    assert.match(r.out, /veredicto: corroborated/);
-    assert.match(r.out, /verificación local: .* exit 0 ✓/);
+    assert.match(r.out, /veredicto: partial/, 'sin verificación todavía');
+    assert.doesNotMatch(r.out, /verificación local/, 'el turno no ejecuta nada fuera del sandbox');
+    const v = cli(sb, ['verify', '--session', 'w', '--cmd', `"${process.execPath}" -e "process.exit(0)"`]);
+    assert.equal(v.code, 0, v.err + v.out);
+    assert.match(v.out, /exit 0 ✓ .*veredicto: corroborated/);
+    assert.match(cli(sb, ['show', lastRun(sb).runId]).out, /verificación local: .* exit 0 ✓/);
+    assert.ok(ledger(sb).some((e) => e.type === 'verify' && e.exitCode === 0));
     const a = args(sb);
     assert.equal(a.settings.toolPermission, 'request-review');
     assert.equal(a.settings.agentMode, 'auto');
@@ -346,13 +362,29 @@ describe('modo escritura', () => {
 
   test('verificación fallida y cambios no declarados', () => {
     const sb = sandbox();
-    const r = cli(sb, ['start', '--repo', sb.repo, '--mode', 'write', '--task', 'x', '--verify', `"${process.execPath}" -e "process.exit(1)"`], {
+    const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'f', '--mode', 'write', '--task', 'x'], {
       FAKE_AGY_WRITE: JSON.stringify({ 'src/app.js': 'x', 'extra.js': 'y' }), FAKE_AGY_REPORT: goodReport({ findings: [], changes: [{ path: 'src/app.js', description: 'x' }] }),
     });
     assert.equal(r.code, 0);
-    assert.match(r.out, /veredicto: unsupported/);
     assert.match(r.out, /cambios no declarados: extra\.js/);
-    assert.match(r.out, /verificación falló/);
+    const v = cli(sb, ['verify', '--session', 'f', '--cmd', `"${process.execPath}" -e "process.exit(1)"`]);
+    assert.equal(v.code, 1);
+    assert.match(v.out, /exit 1 ✗ .*veredicto: unsupported/);
+    assert.match(cli(sb, ['show', lastRun(sb).runId]).out, /verificación falló/);
+  });
+
+  test('verify: no ejecuta nada si el workspace no coincide con el parche revisado; --verify en start se rechaza', () => {
+    const sb = sandbox();
+    const old = cli(sb, ['start', '--repo', sb.repo, '--mode', 'write', '--task', 'x', '--verify', 'node -e 1'], { FAKE_AGY_REPORT: goodReport() });
+    assert.equal(old.code, 2);
+    assert.match(old.err, /revisa el parche/i);
+    assert.equal(cli(sb, ['start', '--repo', sb.repo, '--session', 'd', '--mode', 'write', '--task', 'x'], { FAKE_AGY_REPORT: goodReport() }).code, 0);
+    fs.writeFileSync(path.join(session(sb, 'd').ws, 'src', 'app.js'), 'cambio posterior sin revisar\n');
+    const marker = path.join(sb.root, 'ran.txt');
+    const v = cli(sb, ['verify', '--session', 'd', '--cmd', `"${process.execPath}" -e "require('fs').writeFileSync(process.argv[1], '1')" "${marker}"`]);
+    assert.equal(v.code, 8, v.out);
+    assert.match(v.err, /no coincide con el parche revisado/);
+    assert.ok(!fs.existsSync(marker), 'el comando no se ejecutó');
   });
 });
 
@@ -422,11 +454,13 @@ describe('selección de modelo y cuota', () => {
     assert.match(a.out, /gasto por encima del ritmo semanal/);
   });
 
-  test('/usage no disponible: se avisa y se continúa', () => {
+  test('/usage no disponible: falla cerrado sin lanzar agy ni dejar sesión', () => {
     const sb = sandbox();
-    const r = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { FAKE_AGY_USAGE: 'broken', FAKE_AGY_REPORT: goodReport() });
-    assert.equal(r.code, 0, r.err);
-    assert.match(r.out, /cuota no consultable/);
+    const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'q', '--task', 'x'], { FAKE_AGY_USAGE: 'broken', FAKE_AGY_REPORT: goodReport() });
+    assert.equal(r.code, 9, r.err + r.out);
+    assert.match(r.err, /No se pudo consultar la cuota/);
+    assert.ok(!fs.existsSync(sb.argsOut), 'no hubo turno de agy');
+    assert.ok(!fs.existsSync(path.join(sb.state, 'sessions', 'q.json')), 'no deja sesión a medias');
   });
 
   test('salida vacía con la cuota agotada después: quota_exhausted', () => {
@@ -548,6 +582,14 @@ describe('adoptar una conversación existente de agy (--conversation)', () => {
     assert.match(fs.readFileSync(path.join(sb.state, 'runs', lastRun(sb).runId, 'prompt.txt'), 'utf8'), /continues earlier work that referred to/);
     assert.equal(cli(sb, ['continue', '--session', 'adopt', '--task', 'más'], { FAKE_AGY_REPORT: goodReport() }).code, 0);
     assert.equal(args(sb).argv[args(sb).argv.indexOf('--conversation') + 1], ID);
+    // Una conversación = una sesión: otra sesión no puede adoptarla (ni escribir a la vez en su base).
+    fs.rmSync(sb.argsOut, { force: true });
+    const dup = cli(sb, ['start', '--repo', sb.repo, '--session', 'adopt2', '--conversation', ID, '--task', 'x'], { FAKE_AGY_REPORT: goodReport() });
+    assert.equal(dup.code, 6, dup.out + dup.err);
+    assert.match(dup.err, /ya pertenece a la sesión "adopt"/);
+    assert.ok(!fs.existsSync(sb.argsOut), 'no se lanzó agy');
+    assert.equal(cli(sb, ['drop', '--session', 'adopt']).code, 0);
+    assert.equal(cli(sb, ['start', '--repo', sb.repo, '--session', 'adopt2', '--conversation', ID, '--task', 'x'], { FAKE_AGY_REPORT: goodReport() }).code, 0, 'tras drop se puede adoptar');
   });
 
   test('ID inexistente o inválido: error sin crear sesión ni llamar a agy', () => {
@@ -578,7 +620,10 @@ describe('V1: sandbox, rendimiento y skill', () => {
     assert.ok(!a.argv.includes('--sandbox'));
     assert.equal(a.settings.enableTerminalSandbox, false);
     assert.equal(a.settings.toolPermission, 'request-review', 'sin sandbox no se relajan los permisos');
-    assert.match(off.out, /sandbox no solicitado \(config\): Auto puede activarlo.*--link deps es escribible/);
+    assert.match(off.out, /sandbox no solicitado \(config\): Auto puede activarlo/);
+    assert.match(off.out, /--link deps: unión ESCRIBIBLE al original/);
+    const linkedOn = cli(sb, ['start', '--repo', sb.repo, '--task', 'x', '--link', 'deps'], { FAKE_AGY_REPORT: goodReport() });
+    assert.match(linkedOn.out, /--link deps: unión ESCRIBIBLE al original/, 'también con sandbox: la unión está dentro del workspace');
     const unconfirmed = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { FAKE_AGY_NO_SANDBOX_LOG: '1', FAKE_AGY_REPORT: goodReport() });
     assert.match(unconfirmed.out, /el log de agy no confirma que se activara/);
   });
@@ -602,13 +647,15 @@ describe('V1: sandbox, rendimiento y skill', () => {
 
   test('el resultado de --verify (ejecutado por el puente, sin sandbox) vuelve a Gemini en el siguiente turno', () => {
     const sb = sandbox();
-    const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'v', '--mode', 'write', '--task', 'x', '--verify', 'node -e "console.log(\'FALLO-X\'); process.exit(3)"'], { FAKE_AGY_REPORT: goodReport() });
+    const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'v', '--mode', 'write', '--task', 'x'], { FAKE_AGY_REPORT: goodReport() });
     assert.equal(r.code, 0, r.out + r.err);
-    assert.match(r.out, /verificación local: .* exit 3 ✗/);
+    const v = cli(sb, ['verify', '--session', 'v', '--cmd', 'node -e "console.log(\'FALLO-X\'); process.exit(3)"']);
+    assert.match(v.out, /exit 3 ✗/);
     assert.equal(cli(sb, ['continue', '--session', 'v', '--task', 'arréglalo'], { FAKE_AGY_REPORT: goodReport() }).code, 0);
     const prompt = fs.readFileSync(path.join(sb.state, 'runs', lastRun(sb).runId, 'prompt.txt'), 'utf8');
     assert.match(prompt, /the reviewer ran `node -e .*`: exit 3/);
     assert.match(prompt, /FALLO-X/);
+    assert.equal(session(sb, 'v').lastVerify, null, 'la verificación se envía una sola vez');
   });
 
   test('skill: instalación reversible mediante unión, sin pisar nada ajeno', () => {

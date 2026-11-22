@@ -54,13 +54,31 @@ export function listSourceFiles(src) {
   return { files, isGit: false };
 }
 
-// Huella del origen: detecta cambios en el original durante una ejecución y
-// conversaciones cuyo snapshot quedó obsoleto.
+// Huella del origen basada en contenido: detecta cambios aunque se conserven tamaño y mtime.
+function hashFile(filePath, buf) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) return null;
+    const h = crypto.createHash('sha256');
+    let n;
+    while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) h.update(buf.subarray(0, n));
+    return `${st.size}:${h.digest('hex')}`;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* ya cerrado */ } }
+  }
+}
+
 export function fingerprint(src) {
   const { files, isGit } = listSourceFiles(src);
   const entries = {};
+  const buf = Buffer.allocUnsafe(64 * 1024);
   for (const f of files.sort()) {
-    try { const st = fs.statSync(path.join(src, f)); entries[f] = `${st.size}:${Math.trunc(st.mtimeMs)}`; } catch { /* borrado */ }
+    const entry = hashFile(path.join(src, f), buf);
+    if (entry !== null) entries[f] = entry;
   }
   let head = null;
   if (isGit) { try { head = git(src, ['rev-parse', 'HEAD']).trim(); } catch { head = null; } }
