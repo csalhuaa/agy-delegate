@@ -11,6 +11,7 @@
         "required": ["claim", "confidence", "evidence"],
         "properties": {
           "claim": { "type": "string" },
+          "severity": { "type": "string", "enum": ["critical", "high", "medium", "low", "info"], "description": "Opcional: gravedad real del hallazgo (critical/high bloqueantes, medium relevante, low menor, info observación sin defecto)." },
           "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
           "evidence": {
             "type": "array",

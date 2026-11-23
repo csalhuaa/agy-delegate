@@ -901,5 +901,26 @@ describe('V1: sandbox, rendimiento y skill', () => {
     assert.equal(okDrop.code, 0, okDrop.err);
     assert.match(okDrop.out, /eliminada de agy/);
     assert.ok(!fs.existsSync(ownDb), 'el .db creado por el puente sí se borra con --delete-conv');
+
+    // outcome --close sobre sesión adoptada: registra outcome, cierra la sesión y CONSERVA el .db adoptado.
+    const extRunId = lastRun(sb).runId;
+    const closeAdopted = cli(sb, ['outcome', extRunId, '--result', 'accepted', '--note', 'listo', '--close']);
+    assert.equal(closeAdopted.code, 0, closeAdopted.err);
+    assert.match(closeAdopted.out, /registrado: .* → accepted/);
+    assert.match(closeAdopted.out, /conversación adoptada .* conservada en agy/);
+    assert.ok(fs.existsSync(adoptedDb), 'outcome --close nunca borra un .db adoptado');
+    assert.ok(!fs.existsSync(path.join(sb.state, 'sessions', 's-ext.json')));
+
+    // outcome --close sobre sesión propia: registra outcome, cierra la sesión y borra su .db desechable.
+    assert.equal(cli(sb, ['start', '--repo', sb.repo, '--session', 's-close', '--task', 'x'], { FAKE_AGY_REPORT: goodReport() }).code, 0);
+    const closeConv = session(sb, 's-close').conversationId;
+    const closeDb = path.join(sb.agyHome, 'conversations', `${closeConv}.db`);
+    const closeRunId = lastRun(sb).runId;
+    const closeOwn = cli(sb, ['outcome', closeRunId, '--result', 'accepted', '--close']);
+    assert.equal(closeOwn.code, 0, closeOwn.err);
+    assert.match(closeOwn.out, /eliminada de agy/);
+    assert.ok(!fs.existsSync(closeDb), 'outcome --close borra el .db creado por el puente');
+    assert.ok(!fs.existsSync(path.join(sb.state, 'sessions', 's-close.json')));
+    assert.equal(ledger(sb).filter((e) => e.type === 'outcome' && e.runId === closeRunId)[0].closed, true);
   });
 });

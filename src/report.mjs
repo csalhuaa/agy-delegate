@@ -33,6 +33,7 @@ export function buildPrompt({ mode, task, turn, isolation = 'direct', omittedCou
   lines.push(
     'RULES:',
     '- Every finding needs evidence: path relative to the workspace root, line number, and a quote copied VERBATIM from that file (1-3 lines, max 200 chars). If citing a git branch/commit other than the working tree (via git diff/show), set optional "ref" (e.g. "origin/feat/x"). Findings without verifiable evidence are discarded.',
+    '- Do not invent or inflate minor findings just to populate "findings": if there are no real defects, return "findings": [] and state that in "summary". Set optional "severity" honestly (critical|high|medium|low|info).',
     '- commands_run and tests must list ONLY commands you actually executed in this turn, copying the exact CommandLine (or an exact contiguous prefix for long inline scripts, without summarizing with "..." or omitting intermediate commands), with their real exit code. If you did not run tests, use result "not_run". Never invent output.',
     '- Put anything you could not verify in "uncertainties".',
     '- Be concise: no file dumps, summary of at most 4 sentences. Stay within the task scope and stop when done.',
@@ -73,7 +74,9 @@ export function extractReport(result) {
     summary: typeof raw.summary === 'string' ? raw.summary : (issues.push('missing_summary'), ''),
     status: ['completed', 'partial', 'blocked'].includes(raw.status) ? raw.status : (issues.push('bad_status'), 'partial'),
     findings: arr('findings').filter((f) => f && typeof f.claim === 'string').map((f) => ({
-      claim: f.claim, confidence: f.confidence ?? 'unknown',
+      claim: f.claim,
+      severity: ['critical', 'high', 'medium', 'low', 'info'].includes(f.severity) ? f.severity : null,
+      confidence: f.confidence ?? 'unknown',
       evidence: Array.isArray(f.evidence) ? f.evidence.filter((e) => e && typeof e === 'object') : [],
     })),
     changes: arr('changes').filter((c) => c && typeof c.path === 'string'),
@@ -162,7 +165,7 @@ export function verifyReport({ report, ws, mode, actualChanges, toolCalls, verif
   const findings = report.findings.map((f, i) => {
     const ev = f.evidence.map((e) => ({ path: e.path, ...(e.ref ? { ref: e.ref } : {}), line: e.line, check: checkEvidence(ws, e) }));
     const ok = ev.some((e) => OK_EVIDENCE.has(e.check));
-    return { id: `F${i + 1}`, claim: f.claim, confidence: f.confidence, status: ok ? 'corroborated' : 'unsupported', evidence: ev };
+    return { id: `F${i + 1}`, claim: f.claim, ...(f.severity ? { severity: f.severity } : {}), confidence: f.confidence, status: ok ? 'corroborated' : 'unsupported', evidence: ev };
   });
 
   const actual = new Set(actualChanges.files.map((f) => normPath(f.path)));
@@ -264,7 +267,8 @@ export function renderCompact(run) {
     L.push('hallazgos:');
     for (const f of v.findings.slice(0, 8)) {
       const e = f.evidence.find((x) => OK_EVIDENCE.has(x.check)) ?? f.evidence[0];
-      L.push(` [${MARK[f.status]}] ${f.id} (${f.confidence}) ${clip(f.claim, 220)}${e ? ` — ${e.ref ? `${e.ref}:` : ''}${e.path}:${e.line ?? '?'}${OK_EVIDENCE.has(e.check) ? '' : ` [${e.check}]`}` : ' — sin evidencia'}`);
+      const tag = f.severity ? `${f.severity}/${f.confidence}` : f.confidence;
+      L.push(` [${MARK[f.status]}] ${f.id} (${tag}) ${clip(f.claim, 220)}${e ? ` — ${e.ref ? `${e.ref}:` : ''}${e.path}:${e.line ?? '?'}${OK_EVIDENCE.has(e.check) ? '' : ` [${e.check}]`}` : ' — sin evidencia'}`);
     }
     if (v.findings.length > 8) L.push(` … ${v.findings.length - 8} más`);
   }

@@ -27,7 +27,8 @@ const HELP = `agy-bridge — delega tareas a Antigravity (Gemini) en el repo rea
            (nativo, sin sandbox); si falla, el resultado va a Gemini en el próximo continue
   revert   RUN_ID     deshace los cambios de ese turno (modo directo) solo si nadie los tocó después
   show     RUN_ID [--section summary|findings|changes|commands|uncertainties|next|patch|raw|prompt]
-  outcome  RUN_ID --result accepted|rework|rejected [--note TEXTO]
+  outcome  RUN_ID --result accepted|rework|rejected [--note TEXTO] [--close]
+           (--close: al dar por cerrada la tarea/PR, limpia la sesión y su .db si lo creó el puente)
   quota    estado de cuota por grupo (agy -p /usage, sin gastar cuota)
   sessions [--repo DIR] | stats | prune [--keep N] [--dry-run] | cancel --session N | drop --session N [--delete-conv] | doctor
   skill    install | uninstall | status   skill personal de Claude Code (unión a skill/agy-delegate)
@@ -42,7 +43,7 @@ const OPTIONS = {
   'verify-timeout': { type: 'string' }, kind: { type: 'string' }, exclude: { type: 'string', multiple: true },
   link: { type: 'string', multiple: true }, conversation: { type: 'string' }, refresh: { type: 'boolean' }, 'allow-stale': { type: 'boolean' },
   'force-turn': { type: 'boolean' }, section: { type: 'string' }, result: { type: 'string' }, note: { type: 'string' },
-  keep: { type: 'string' }, 'dry-run': { type: 'boolean' }, 'delete-conv': { type: 'boolean' },
+  keep: { type: 'string' }, 'dry-run': { type: 'boolean' }, 'delete-conv': { type: 'boolean' }, close: { type: 'boolean' },
   json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
 };
 
@@ -169,6 +170,29 @@ function prune(cfg, { keep = 20, dryRun = false } = {}) {
   if (!removedRuns.length && !removedWs.length) return `nada que limpiar (se conservan las últimas ${keep} ejecuciones y las sesiones activas)`;
   const prefix = dryRun ? 'simulación (dry-run)' : 'limpiado';
   return `${prefix}: ${removedRuns.length} ejecución(es) antigua(s), ${removedWs.length} copia(s) huérfana(s) (${mb}; ledger.jsonl intacto)`;
+}
+
+function dropSession(cfg, name, { deleteConv = false, keepAdopted = false } = {}) {
+  const s = loadSession(cfg, checkName(name));
+  if (!s) throw new BridgeError('session_missing', 'No existe esa sesión', EXIT.usage);
+  if (readLock(cfg, s.name)) throw new BridgeError('session_busy', 'La sesión está en uso', EXIT.conflict);
+  if (deleteConv && s.adopted && !keepAdopted) {
+    throw new BridgeError('adopted_conversation', `No se borra el .db de la conversación adoptada ${s.conversationId ?? ''} (creada fuera del puente). Ejecuta drop sin --delete-conv para quitar solo la sesión del puente.`, EXIT.conflict);
+  }
+  // Solo se borra la COPIA de una sesión en modo copia; en modo directo el workspace es el repo real.
+  const copyWs = (s.isolation ?? 'copy') === 'copy' && path.resolve(s.ws).toLowerCase().startsWith(path.resolve(cfg.workspacesDir).toLowerCase() + path.sep);
+  if (copyWs) fs.rmSync(s.ws, { recursive: true, force: true });
+  for (const suf of ['.json', '.fingerprint.json']) fs.rmSync(path.join(cfg.sessionsDir, s.name + suf), { force: true });
+  let convMsg = `la conversación ${s.conversationId ?? '-'} sigue en agy`;
+  if (deleteConv && !s.adopted && s.conversationId && UUID_RE.test(s.conversationId)) {
+    const db = path.join(cfg.agyHome, 'conversations', `${s.conversationId}.db`);
+    const existed = fs.existsSync(db);
+    for (const ext of ['', '-wal', '-shm']) fs.rmSync(`${db}${ext}`, { force: true });
+    convMsg = existed ? `conversación ${s.conversationId} eliminada de agy` : `la conversación ${s.conversationId} ya no existía en agy`;
+  } else if (deleteConv && s.adopted) {
+    convMsg = `conversación adoptada ${s.conversationId ?? '-'} conservada en agy`;
+  }
+  return `Sesión ${s.name} eliminada${copyWs ? ' junto con su copia' : ' (el repo no se toca)'}; ${convMsg}.`;
 }
 
 function quota(cfg) {
@@ -304,10 +328,15 @@ async function main(argv) {
     }
     case 'show': console.log(show(cfg, positionals[0], values.section)); return EXIT.ok;
     case 'outcome': {
-      runFile(cfg, positionals[0]);
+      const run = runFile(cfg, positionals[0]);
       if (!['accepted', 'rework', 'rejected'].includes(values.result)) throw new BridgeError('usage', '--result debe ser accepted|rework|rejected', EXIT.usage);
-      appendLedger(cfg, { type: 'outcome', runId: positionals[0], result: values.result, note: values.note ?? null });
-      console.log(`registrado: ${positionals[0]} → ${values.result}`);
+      let closeMsg = null;
+      if (values.close && run.session) {
+        const s = loadSession(cfg, run.session);
+        closeMsg = s ? dropSession(cfg, run.session, { deleteConv: true, keepAdopted: true }) : `Sesión ${run.session} ya estaba cerrada.`;
+      }
+      appendLedger(cfg, { type: 'outcome', runId: positionals[0], result: values.result, note: values.note ?? null, ...(values.close ? { closed: true } : {}) });
+      console.log(`registrado: ${positionals[0]} → ${values.result}${closeMsg ? `\n${closeMsg}` : ''}`);
       return EXIT.ok;
     }
     case 'sessions': {
@@ -354,24 +383,7 @@ async function main(argv) {
       return EXIT.ok;
     }
     case 'drop': {
-      const s = loadSession(cfg, checkName(values.session));
-      if (!s) throw new BridgeError('session_missing', 'No existe esa sesión', EXIT.usage);
-      if (readLock(cfg, s.name)) throw new BridgeError('session_busy', 'La sesión está en uso', EXIT.conflict);
-      if (values['delete-conv'] && s.adopted) {
-        throw new BridgeError('adopted_conversation', `No se borra el .db de la conversación adoptada ${s.conversationId ?? ''} (creada fuera del puente). Ejecuta drop sin --delete-conv para quitar solo la sesión del puente.`, EXIT.conflict);
-      }
-      // Solo se borra la COPIA de una sesión en modo copia; en modo directo el workspace es el repo real.
-      const copyWs = (s.isolation ?? 'copy') === 'copy' && path.resolve(s.ws).toLowerCase().startsWith(path.resolve(cfg.workspacesDir).toLowerCase() + path.sep);
-      if (copyWs) fs.rmSync(s.ws, { recursive: true, force: true });
-      for (const suf of ['.json', '.fingerprint.json']) fs.rmSync(path.join(cfg.sessionsDir, s.name + suf), { force: true });
-      let convMsg = `la conversación ${s.conversationId ?? '-'} sigue en agy`;
-      if (values['delete-conv'] && s.conversationId && UUID_RE.test(s.conversationId)) {
-        const db = path.join(cfg.agyHome, 'conversations', `${s.conversationId}.db`);
-        const existed = fs.existsSync(db);
-        for (const ext of ['', '-wal', '-shm']) fs.rmSync(`${db}${ext}`, { force: true });
-        convMsg = existed ? `conversación ${s.conversationId} eliminada de agy` : `la conversación ${s.conversationId} ya no existía en agy`;
-      }
-      console.log(`Sesión ${s.name} eliminada${copyWs ? ' junto con su copia' : ' (el repo no se toca)'}; ${convMsg}.`);
+      console.log(dropSession(cfg, values.session, { deleteConv: Boolean(values['delete-conv']) }));
       return EXIT.ok;
     }
     case 'doctor': console.log(doctor(cfg)); return EXIT.ok;

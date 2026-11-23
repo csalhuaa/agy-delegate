@@ -222,8 +222,11 @@ node bin/agy-bridge.mjs show <RUN_ID> --section patch      # diff del turno (ya 
 node bin/agy-bridge.mjs verify --session fix --cmd "npm test"   # opcional: si falla, vuelve a Gemini en continue
 node bin/agy-bridge.mjs revert <RUN_ID>                    # deshacer el turno si nadie tocó esos archivos después
 node bin/agy-bridge.mjs show <RUN_ID> --section findings   # summary|findings|changes|commands|uncertainties|next|patch|prompt|raw
-node bin/agy-bridge.mjs outcome <RUN_ID> --result accepted --note "…"
+node bin/agy-bridge.mjs outcome <RUN_ID> --result accepted --note "…" [--close]  # --close limpia sesión y .db creado por el puente
+node bin/agy-bridge.mjs sessions [--repo D:\proyecto]      # lista sesiones con tamaño .db y última actividad
 node bin/agy-bridge.mjs stats
+node bin/agy-bridge.mjs prune [--keep 20] [--dry-run]      # limpia runs antiguos y copias huérfanas (conserva ledger.jsonl)
+node bin/agy-bridge.mjs drop --session fix [--delete-conv] # --delete-conv borra .db solo si lo creó el puente
 node bin/agy-bridge.mjs start --repo D:\proyecto --isolation copy --session paralelo --task "…"   # copia desechable
 ```
 Modo copia: el parche se aplica con el `applyHint` de `show --section changes`. Con `--link node_modules`, la

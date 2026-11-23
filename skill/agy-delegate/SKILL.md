@@ -11,23 +11,27 @@ un colaborador de confianza y competente. Investiga, edita, refactoriza, depura 
 permisos nativos de Antigravity (Auto). Tú recibes un resumen compacto con evidencias comprobadas y el diff
 exacto de lo que cambió en ese turno.
 
-## Cuándo delegar (delega por defecto en tareas no triviales)
-El objetivo del usuario es **ahorrar cuota de Claude aunque Gemini tarde 2–5 min más**. No te quedes una tarea solo
-porque puedas terminarla más rápido: antes de empezar una tarea sustancial, delega por defecto la tarea entera o su
-parte autocontenida si puedes describirla en un brief claro sin depender de esta conversación:
-- localizar la causa de un bug, entender un módulo o trazar un flujo por varios archivos (≥4 archivos);
-- implementar una funcionalidad o un refactor bien definido (≥2–3 archivos o un módulo + sus pruebas);
-- escribir o ampliar pruebas, migraciones mecánicas o cambios repetitivos por el código;
-- ciclos de ejecutar, leer el error y corregir;
-- **revisión independiente** de un cambio complejo que hiciste tú, antes de darlo por terminado. Usa `--kind review`
-  (modo lectura) y pide que examine `git diff` buscando errores, casos límite y pruebas que falten. Una segunda
-  opinión de otro modelo detecta errores que tú no verías releyendo tu propio trabajo.
+## Cuándo delegar (especialización por rol, no "todo o nada")
+La cuota semanal de Claude Pro es el recurso escaso y la de `agy` (Google AI Pro) sobra: **prioriza ahorrar cuota
+de Claude aunque Gemini tarde 2–5 min más**. No te quedes una tarea solo porque puedas terminarla más rápido.
 
-Puedes repartir: tú haces la parte que depende de esta conversación y Gemini la parte autocontenida (por ejemplo,
-tú diseñas la interfaz y Gemini implementa los casos y las pruebas).
+Reparte por fortaleza real:
+- **Tú (Claude):** diseño y arquitectura, aclarar requisitos con el usuario, ediciones pequeñas o muy acopladas a
+  esta conversación (1–2 archivos evidentes), revisión de diffs y retoques menores (<20 líneas) sobre entregas de
+  Gemini.
+- **Delega por defecto en Gemini (`agy`):**
+  - localizar la causa de un bug, entender un módulo o trazar un flujo por varios archivos (≥4 archivos);
+  - implementar un plan o spec clara que tú ya definiste (≥2–3 archivos o módulo + sus pruebas);
+  - escribir o ampliar pruebas, migraciones mecánicas o refactors repetitivos;
+  - ciclos de ejecutar, leer el error y corregir;
+  - **revisión independiente** de un cambio complejo que hiciste tú, antes de darlo por terminado (`--kind review`,
+    modo lectura, examinando `git diff` buscando errores reales, casos límite y pruebas faltantes; segunda opinión
+    cruzada que detecta puntos ciegos).
+
+Puedes repartir: tú diseñas la interfaz o el plan en 15–20 líneas y Gemini implementa los módulos y las pruebas.
 
 No delegues:
-- lo que resuelves con un par de lecturas o ediciones;
+- lo que resuelves con 1–2 lecturas o ediciones evidentes;
 - decisiones de diseño o de producto que corresponden al usuario;
 - despliegues o acciones irreversibles;
 - cuando el usuario pide que lo hagas tú.
@@ -44,8 +48,13 @@ consume mucha cuota para lo que aporta, encárgalo de otra forma, cambia de tier
   archivos que tocaste.
 
 ## Cómo encargar
-Gemini **no ve esta conversación**. El brief debe incluir: objetivo, contexto útil (síntomas, archivos o
-símbolos conocidos, decisiones tomadas), restricciones, criterio de terminado y qué entregar.
+Gemini **no ve esta conversación**. Un buen brief evita vueltas y retrabajo; estructúralo siempre en 4 puntos breves:
+1. **Objetivo:** qué problema resolver o qué implementar/revisar.
+2. **Alcance:** archivos, módulos o ramas exactas a mirar/tocar (si revisa otra rama con `git diff`/`git show`,
+   recuérdale rellenar `ref` en las citas).
+3. **Restricciones / invariantes:** decisiones ya tomadas, convenciones, qué NO tocar.
+4. **Criterio de terminado:** pruebas a pasar o preguntas concretas a responder (en `review`, pide reportar solo
+   defectos reales con `severity` honesta y `findings: []` si no hay bugs).
 ```bash
 B="node D:/claude-agy-bridge/bin/agy-bridge.mjs"
 $B start --repo "<ruta del repo>" --session <nombre-corto> --kind <tipo> [--mode write] --task-file - <<'EOF'
@@ -64,13 +73,12 @@ EOF
 - Seguimiento en la misma conversación: `$B continue --session <nombre> --task-file - <<'EOF' … EOF`.
 - Conversación de Antigravity existente (el usuario te da un ID): `$B start --repo "<ruta>" --session <nombre>
   --conversation <ID> --task-file - …`. Gemini continúa con su historial y en el mismo directorio.
-- **Ciclo de vida de sesiones (una sesión = una tarea/PR):** antes de crear una sesión nueva, consulta
-  `$B sessions --repo "<ruta>"` para ver sesiones abiertas de ese proyecto, su tamaño `.db` y su actividad; usa
-  `continue` si sigues la misma tarea/PR, y `start` si es una tarea nueva. Evita adoptar conversaciones largas
-  (>15 MB en agy; >50 MB se bloquean salvo `--force-turn`) o encadenar varios PRs distintos en el mismo historial:
-  el contexto acumulado multiplica tiempo y cuota. Si necesitas continuidad desde una conversación muy grande, empieza
-  una sesión nueva con un brief resumido. No ejecutes `drop` por tu cuenta; el usuario limpia cuando quiera con
-  `$B drop --session <nombre>` (o `--delete-conv` para borrar también el `.db` de chats creados por el puente).
+- **Ciclo de vida de sesiones (una tarea/PR = una sesión nueva):** empieza limpio con `start` para cada tarea o
+  PR independiente, y usa `continue` dentro de esa misma tarea/PR (consulta `$B sessions --repo "<ruta>"` para ver
+  si ya existe una sesión abierta para ese PR). No adoptes chats antiguos por tu cuenta (solo si el usuario te da un
+  UUID explícito; >15 MB avisa y >50 MB se bloquea salvo `--force-turn`). Al dar la tarea/PR por terminada, ciérrala
+  con `outcome <RUN_ID> --result … --close` (borra la sesión del puente y el `.db` desechable creado por el puente,
+  conservando `ledger.jsonl` y respetando siempre chats adoptados).
 - Di al usuario en una línea que delegas y por qué; al terminar, resume el resultado con tus palabras.
 
 ## Revisar (proporcional al riesgo y al alcance)
@@ -87,11 +95,12 @@ EOF
 - Después ejecuta tú las pruebas del proyecto. `$B verify --session <nombre> --cmd "<pruebas>"` hace lo mismo y,
   si fallan, envía la salida a Gemini en el siguiente `continue`. Solo se ejecuta sobre el código exacto que dejó
   el turno.
-- ¿No te convence?
-  - Para un retoque pequeño, hazlo tú.
-  - Para algo concreto que Gemini debe corregir, usa `continue` como máximo una o dos veces.
-  - Para descartar el turno, usa `$B revert <RUN_ID>`. Solo revierte si nadie tocó esos archivos después; si no,
-    informa del conflicto sin tocar nada.
+- ¿No te convence o hay errores?
+  - Para un retoque pequeño o localizado (<15–20 líneas, causa clara en el diff), **corrígelo tú directamente** (es
+    más barato que lanzar otro turno).
+  - Para un fallo de enfoque, casos faltantes o pruebas rotas complejas, usa `verify` + `continue` **como máximo 1–2
+    veces**. Si al 2.º no converge, usa `$B revert <RUN_ID>` o continúa tú.
+  - `$B revert <RUN_ID>` solo revierte si nadie tocó esos archivos después; si no, informa del conflicto sin tocar nada.
 - Si Gemini informa de bloqueos repetidos (herramientas, sandbox, pruebas), no insistas: sigue tú desde donde lo
   dejó.
 
@@ -104,9 +113,11 @@ EOF
 - Exit 9 (cuota agotada o no consultable): no cambies de modelo ni grupo por tu cuenta; hazlo tú o informa.
 
 ## Cerrar el ciclo (obligatorio)
-`$B outcome <RUN_ID> --result accepted|rework|rejected --note "<por qué>"`.
+`$B outcome <RUN_ID> --result accepted|rework|rejected --note "<por qué>" [--close]`.
 - `accepted`: lo usaste tal cual o con retoques menores.
 - `rework`: tuviste que corregir o rehacer una parte importante.
 - `rejected`: no sirvió.
+- Añade `--close` cuando la tarea/PR ya terminó y no harás más `continue`: limpia la sesión y su `.db` desechable
+  (si lo creó el puente; los chats adoptados nunca se borran) dejando intactos `ledger.jsonl` y `runs/`.
 
 Junto con la cuota que registra el puente, es la base para decidir qué delegar.

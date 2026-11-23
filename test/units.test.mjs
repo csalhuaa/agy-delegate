@@ -450,16 +450,18 @@ test('checkEvidence verifica citas en otra rama/commit mediante ref opcional', (
 
     const rep = {
       status: 'completed', summary: 'ok', changes: [], commands_run: [], tests: [], uncertainties: [], next_steps: [],
-      findings: [{ claim: 'bug en PR', confidence: 'high', evidence: [{ path: 'solo-rama.js', ref: 'feat/rama-pr', line: 2, quote: 'return 42;' }] }],
+      findings: [{ claim: 'bug en PR', severity: 'critical', confidence: 'high', evidence: [{ path: 'solo-rama.js', ref: 'feat/rama-pr', line: 2, quote: 'return 42;' }] }],
     };
     const v = verifyReport({ report: rep, ws: r.dir, mode: 'read', actualChanges: { files: [] }, toolCalls: [], verifyCmd: null });
     assert.equal(v.verdict, 'corroborated');
+    assert.equal(v.findings[0].severity, 'critical');
     assert.equal(v.findings[0].evidence[0].ref, 'feat/rama-pr');
     const compact = renderCompact({
       runId: 'r1', session: 's', conversationId: 'c', newConversation: true, turn: 1, status: 'completed',
       wallMs: 1000, model: { requested: 'm', verified: true, labels: ['Gemini 4 Neon (Medium)'], group: 'gemini' },
       toolCalls: [], toolCallCount: 0, report: rep, verification: v, detailsCmd: 'show r1',
     });
+    assert.match(compact, /F1 \(critical\/high\)/);
     assert.match(compact, /feat\/rama-pr:solo-rama\.js:2/);
   } finally {
     fs.rmSync(r.dir, { recursive: true, force: true });
