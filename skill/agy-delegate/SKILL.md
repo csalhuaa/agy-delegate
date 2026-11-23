@@ -64,6 +64,10 @@ EOF
 - Seguimiento en la misma conversación: `$B continue --session <nombre> --task-file - <<'EOF' … EOF`.
 - Conversación de Antigravity existente (el usuario te da un ID): `$B start --repo "<ruta>" --session <nombre>
   --conversation <ID> --task-file - …`. Gemini continúa con su historial y en el mismo directorio.
+- **Control de coste del historial:** una sesión por tarea o PR independiente. Evita adoptar conversaciones largas
+  (>15 MB en agy; >50 MB se bloquean salvo `--force-turn`) o encadenar varios PRs distintos en el mismo historial:
+  el contexto acumulado multiplica tiempo y cuota. Si necesitas continuidad desde una conversación muy grande, empieza
+  una sesión nueva con un brief resumido.
 - Di al usuario en una línea que delegas y por qué; al terminar, resume el resultado con tus palabras.
 
 ## Revisar (proporcional al riesgo y al alcance)

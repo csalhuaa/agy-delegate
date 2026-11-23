@@ -244,8 +244,11 @@ export function renderCompact(run) {
   const L = [];
   const v = run.verification;
   L.push(`agy-bridge ${run.runId} · sesión ${run.session} · conv ${run.conversationId ?? '?'}${run.newConversation ? ' (nueva)' : ' (reanudada)'} · turno ${run.turn}`);
-  const u = run.agyReported?.usage;
-  L.push(`estado: ${run.status}${v ? ` · veredicto: ${v.verdict} (${v.counts.corroborated}/${v.counts.findings} hallazgos corroborados)` : ''} · modelo: ${run.model.verified ? `${[...new Set(run.model.labels)].join(', ')} ✓${run.model.familyMatch === false || run.model.variantMatch === false ? ` ⚠ pedido ${run.model.requested}` : ''}` : `NO VERIFICADO (pedido ${run.model.requested})`} · ${Math.round(run.wallMs / 1000)}s${u?.total_tokens != null ? ` · ${u.total_tokens} tokens agy` : ''}`);
+  const u = run.agyReported?.turnUsage ?? run.agyReported?.usage;
+  const totalTok = u?.total_tokens;
+  const cumTok = run.agyReported?.usage?.total_tokens;
+  const tokLabel = totalTok != null ? ` · ${totalTok} tokens agy${run.agyReported?.turnUsage && cumTok != null && cumTok > totalTok ? ' (turno)' : ''}` : '';
+  L.push(`estado: ${run.status}${v ? ` · veredicto: ${v.verdict} (${v.counts.corroborated}/${v.counts.findings} hallazgos corroborados)` : ''} · modelo: ${run.model.verified ? `${[...new Set(run.model.labels)].join(', ')} ✓${run.model.familyMatch === false || run.model.variantMatch === false ? ` ⚠ pedido ${run.model.requested}` : ''}` : `NO VERIFICADO (pedido ${run.model.requested})`} · ${Math.round(run.wallMs / 1000)}s${tokLabel}`);
   if (run.model.reason) L.push(`selección: ${clip(run.model.reason, 160)}`);
   const q = run.quota;
   if (q?.state) L.push(`cuota ${run.model.group}: antes ${q.state.summary}${q.delta ? ` · consumo aprox. ${Object.entries(q.delta).map(([w, d]) => `${w} ${(d * 100).toFixed(2)} pp`).join(', ')}` : ''}`);

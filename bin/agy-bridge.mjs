@@ -28,7 +28,7 @@ const HELP = `agy-bridge — delega tareas a Antigravity (Gemini) en el repo rea
   show     RUN_ID [--section summary|findings|changes|commands|uncertainties|next|patch|raw|prompt]
   outcome  RUN_ID --result accepted|rework|rejected [--note TEXTO]
   quota    estado de cuota por grupo (agy -p /usage, sin gastar cuota)
-  sessions | stats | cancel --session N | drop --session N | doctor
+  sessions | stats | prune [--keep N] [--dry-run] | cancel --session N | drop --session N | doctor
   skill    install | uninstall | status   skill personal de Claude Code (unión a skill/agy-delegate)
 
 Modelo: --model > --tier > tabla kinds de config/models.json > modo. --allow-argon autoriza usar
@@ -41,6 +41,7 @@ const OPTIONS = {
   'verify-timeout': { type: 'string' }, kind: { type: 'string' }, exclude: { type: 'string', multiple: true },
   link: { type: 'string', multiple: true }, conversation: { type: 'string' }, refresh: { type: 'boolean' }, 'allow-stale': { type: 'boolean' },
   'force-turn': { type: 'boolean' }, section: { type: 'string' }, result: { type: 'string' }, note: { type: 'string' },
+  keep: { type: 'string' }, 'dry-run': { type: 'boolean' },
   json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
 };
 
@@ -107,9 +108,66 @@ function stats(cfg) {
   for (const [k, g] of groups) {
     const med = median(g.wall) ?? 0;
     const qmed = median(g.quota);
-    lines.push(`${k}: ${g.runs} ejec · completadas ${g.completed} · veredicto ✓${g.corroborated} ~${g.partial} ✗${g.unsupported} · resultado aceptado ${g.accepted} / retrabajo ${g.rework} / rechazado ${g.rejected} / pendiente ${g.pending} · mediana ${Math.round(med / 1000)}s${qmed != null ? ` · cuota mediana ${(qmed * 100).toFixed(2)} pp` : ''}`);
+    const qmax = g.quota.length > 1 ? Math.max(...g.quota) : null;
+    lines.push(`${k}: ${g.runs} ejec · completadas ${g.completed} · veredicto ✓${g.corroborated} ~${g.partial} ✗${g.unsupported} · resultado aceptado ${g.accepted} / retrabajo ${g.rework} / rechazado ${g.rejected} / pendiente ${g.pending} · mediana ${Math.round(med / 1000)}s${qmed != null ? ` · cuota mediana ${(qmed * 100).toFixed(2)} pp${qmax != null ? ` (máx ${(qmax * 100).toFixed(2)} pp)` : ''}` : ''}`);
   }
   return lines.join('\n');
+}
+
+function dirBytes(dir) {
+  let total = 0;
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, ent.name);
+    if (ent.isSymbolicLink()) continue;
+    try { total += ent.isDirectory() ? dirBytes(p) : fs.statSync(p).size; } catch { /* omitido */ }
+  }
+  return total;
+}
+
+// Limpia ejecuciones antiguas de .state/runs/ y copias huérfanas de .state/ws/.
+// Nunca borra ledger.jsonl, la última ejecución de una sesión existente ni sesiones en uso.
+function prune(cfg, { keep = 20, dryRun = false } = {}) {
+  const keepRuns = new Set();
+  const activeWs = new Set();
+  if (fs.existsSync(cfg.sessionsDir)) {
+    for (const f of fs.readdirSync(cfg.sessionsDir).filter((x) => x.endsWith('.json') && !x.endsWith('.fingerprint.json'))) {
+      try {
+        const s = readJson(path.join(cfg.sessionsDir, f));
+        if (s.lastRunId) keepRuns.add(s.lastRunId);
+        if ((s.isolation ?? 'copy') === 'copy') activeWs.add(path.basename(s.ws));
+      } catch { /* ilegible */ }
+    }
+  }
+  const removedRuns = [];
+  const removedWs = [];
+  let bytes = 0;
+  if (fs.existsSync(cfg.runsDir)) {
+    const all = fs.readdirSync(cfg.runsDir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort();
+    if (keep > 0) for (const id of all.slice(-keep)) keepRuns.add(id);
+    const now = Date.now();
+    for (const id of all) {
+      if (keepRuns.has(id)) continue;
+      const p = path.join(cfg.runsDir, id);
+      // No tocar una ejecución posiblemente en curso (sin run.json y creada hace menos de 10 min).
+      if (!fs.existsSync(path.join(p, 'run.json')) && now - fs.statSync(p).mtimeMs < 600e3) continue;
+      bytes += dirBytes(p);
+      removedRuns.push(id);
+      if (!dryRun) fs.rmSync(p, { recursive: true, force: true });
+    }
+  }
+  if (fs.existsSync(cfg.workspacesDir)) {
+    for (const ent of fs.readdirSync(cfg.workspacesDir, { withFileTypes: true })) {
+      if (!ent.isDirectory() || activeWs.has(ent.name)) continue;
+      const p = path.join(cfg.workspacesDir, ent.name);
+      bytes += dirBytes(p);
+      removedWs.push(ent.name);
+      if (!dryRun) fs.rmSync(p, { recursive: true, force: true });
+    }
+  }
+  const mb = `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (!removedRuns.length && !removedWs.length) return `nada que limpiar (se conservan las últimas ${keep} ejecuciones y las sesiones activas)`;
+  const prefix = dryRun ? 'simulación (dry-run)' : 'limpiado';
+  return `${prefix}: ${removedRuns.length} ejecución(es) antigua(s), ${removedWs.length} copia(s) huérfana(s) (${mb}; ledger.jsonl intacto)`;
 }
 
 function quota(cfg) {
@@ -261,6 +319,12 @@ async function main(argv) {
       return EXIT.ok;
     }
     case 'stats': console.log(stats(cfg)); return EXIT.ok;
+    case 'prune': {
+      const k = values.keep === undefined ? 20 : Number(values.keep);
+      if (!Number.isInteger(k) || k < 0) throw new BridgeError('usage', '--keep debe ser un entero ≥ 0', EXIT.usage);
+      console.log(prune(cfg, { keep: k, dryRun: Boolean(values['dry-run']) }));
+      return EXIT.ok;
+    }
     case 'quota': console.log(quota(cfg)); return EXIT.ok;
     case 'skill': console.log(skill(cfg, positionals[0])); return EXIT.ok;
     case 'cancel': {

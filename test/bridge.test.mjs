@@ -821,6 +821,47 @@ describe('V1: sandbox, rendimiento y skill', () => {
     const st = cli(sb, ['stats']);
     assert.equal(st.code, 0);
     assert.match(st.out, /review · read · Gemini 4 Neon \(Medium\): 2 ejec/);
+    assert.match(st.out, /máx 1\.00 pp/);
     assert.doesNotMatch(st.out, /gemini-4-neon-medium/);
+  });
+
+  test('control de coste: bloquea adoptar .db enorme (salvo --force-turn), avisa en continue y prune limpia .state', () => {
+    const sb = sandbox();
+    const bigConv = '44444444-4444-4444-8444-444444444444';
+    fs.mkdirSync(path.join(sb.agyHome, 'conversations'), { recursive: true });
+    fs.writeFileSync(path.join(sb.agyHome, 'conversations', `${bigConv}.db`), Buffer.alloc(2048));
+    const lim = { AGY_BRIDGE_LIMITS: JSON.stringify({ warnConversationBytes: 512, maxAdoptConversationBytes: 1024 }), FAKE_AGY_REPORT: goodReport() };
+
+    // > maxAdoptConversationBytes: bloqueado sin llamar a agy.
+    const blocked = cli(sb, ['start', '--repo', sb.repo, '--session', 'big', '--conversation', bigConv, '--task', 'x'], lim);
+    assert.equal(blocked.code, 2, blocked.out + blocked.err);
+    assert.match(blocked.err, /conversation_too_large/);
+    assert.ok(!fs.existsSync(sb.argsOut));
+
+    // Con --force-turn: permite adoptar pero avisa del tamaño.
+    const forced = cli(sb, ['start', '--repo', sb.repo, '--session', 'big', '--conversation', bigConv, '--force-turn', '--task', 'x'], lim);
+    assert.equal(forced.code, 0, forced.out + forced.err);
+    assert.match(forced.out, /conversación adoptada grande/);
+
+    // En continue también avisa si el .db supera warnConversationBytes.
+    const cont = cli(sb, ['continue', '--session', 'big', '--task', 'mas'], lim);
+    assert.equal(cont.code, 0, cont.out + cont.err);
+    assert.match(cont.out, /historial de conversación grande/);
+
+    // prune: crea una copia huérfana y verifica dry-run + limpieza real sin tocar lastRunId ni ledger.
+    fs.mkdirSync(path.join(sb.state, 'ws', 'huerfana'), { recursive: true });
+    fs.writeFileSync(path.join(sb.state, 'ws', 'huerfana', 'a.txt'), 'hola');
+    const runsBefore = fs.readdirSync(path.join(sb.state, 'runs'));
+    assert.equal(runsBefore.length, 2);
+    const dry = cli(sb, ['prune', '--keep', '1', '--dry-run']);
+    assert.equal(dry.code, 0, dry.err);
+    assert.match(dry.out, /simulación \(dry-run\): 1 ejecución\(es\) antigua\(s\), 1 copia\(s\) huérfana\(s\)/);
+    assert.ok(fs.existsSync(path.join(sb.state, 'ws', 'huerfana')));
+    const real = cli(sb, ['prune', '--keep', '1']);
+    assert.equal(real.code, 0, real.err);
+    assert.match(real.out, /limpiado: 1 ejecución\(es\) antigua\(s\), 1 copia\(s\) huérfana\(s\)/);
+    assert.ok(!fs.existsSync(path.join(sb.state, 'ws', 'huerfana')));
+    assert.deepEqual(fs.readdirSync(path.join(sb.state, 'runs')), [session(sb, 'big').lastRunId]);
+    assert.equal(ledger(sb).filter((e) => e.type === 'run').length, 2, 'ledger.jsonl intacto');
   });
 });

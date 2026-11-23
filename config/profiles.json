@@ -32,6 +32,8 @@
     "maxTurnsPerSession": 12,
     "warnTurnsFrom": 6,
     "maxConsecutiveBad": 2,
+    "warnConversationBytes": 15728640,
+    "maxAdoptConversationBytes": 52428800,
     "maxPromptChars": 24000,
     "maxFileBytes": 1048576,
     "maxSnapshotBytes": 314572800

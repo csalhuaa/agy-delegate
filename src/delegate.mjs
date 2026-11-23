@@ -226,7 +226,16 @@ export async function delegate(cfg, opts) {
       // tal cual, pero trabajando sobre el snapshot del repo indicado.
       if (opts.conversation) {
         if (!UUID_RE.test(opts.conversation)) throw new BridgeError('usage', `--conversation debe ser un UUID: ${opts.conversation}`, EXIT.usage);
-        if (!fs.existsSync(path.join(cfg.agyHome, 'conversations', `${opts.conversation}.db`))) throw new BridgeError('conversation_missing', `La conversación ${opts.conversation} no existe en agy (${cfg.agyHome}).`, EXIT.integrity);
+        const convDb = path.join(cfg.agyHome, 'conversations', `${opts.conversation}.db`);
+        if (!fs.existsSync(convDb)) throw new BridgeError('conversation_missing', `La conversación ${opts.conversation} no existe en agy (${cfg.agyHome}).`, EXIT.integrity);
+        const dbBytes = fs.statSync(convDb).size;
+        const mb = (b) => `${(b / (1024 * 1024)).toFixed(1)} MB`;
+        if (limits.maxAdoptConversationBytes && dbBytes > limits.maxAdoptConversationBytes && !opts.forceTurn) {
+          throw new BridgeError('conversation_too_large', `La conversación ${opts.conversation} ocupa ${mb(dbBytes)} (límite ${mb(limits.maxAdoptConversationBytes)}): reanudarla dispara tiempo y cuota. Inicia una sesión nueva con un resumen, o usa --force-turn para adoptarla igualmente.`, EXIT.usage);
+        }
+        if (limits.warnConversationBytes && dbBytes > limits.warnConversationBytes) {
+          warnings.push(`conversación adoptada grande (${mb(dbBytes)}): el historial encarece cada turno; considera una sesión nueva con un resumen`);
+        }
         // Una conversación = una sesión del puente: dos sesiones sobre el mismo ID escribirían a la vez en la
         // misma base de agy y mezclarían historiales de workspaces distintos.
         const owner = sessionOwning(cfg, opts.conversation);
@@ -262,7 +271,12 @@ export async function delegate(cfg, opts) {
     } else {
       // Continuar exactamente la conversación registrada; nunca sustituirla en silencio.
       if (!session.conversationId || !UUID_RE.test(session.conversationId)) throw new BridgeError('conversation_missing', `La sesión "${name}" no tiene un ID de conversación válido (¿falló su primer turno?). Inicia una sesión nueva.`, EXIT.integrity);
-      if (!fs.existsSync(path.join(cfg.agyHome, 'conversations', `${session.conversationId}.db`))) throw new BridgeError('conversation_missing', `La conversación ${session.conversationId} ya no existe en agy. No se creará otra en su lugar.`, EXIT.integrity);
+      const convDb = path.join(cfg.agyHome, 'conversations', `${session.conversationId}.db`);
+      if (!fs.existsSync(convDb)) throw new BridgeError('conversation_missing', `La conversación ${session.conversationId} ya no existe en agy. No se creará otra en su lugar.`, EXIT.integrity);
+      const dbBytes = fs.statSync(convDb).size;
+      if (limits.warnConversationBytes && dbBytes > limits.warnConversationBytes) {
+        warnings.push(`historial de conversación grande (${(dbBytes / (1024 * 1024)).toFixed(1)} MB en agy): encarece cada turno; considera una sesión nueva con un resumen`);
+      }
       session.isolation ??= 'copy'; // sesiones anteriores a la V1.1
       session.root ??= session.ws;
       if (session.isolation === 'copy' && !fs.existsSync(path.join(session.ws, '.git'))) throw new BridgeError('workspace_missing', `Falta el snapshot de la sesión: ${session.ws}`, EXIT.integrity);
@@ -466,13 +480,15 @@ export async function delegate(cfg, opts) {
 
     // Modo directo: los cambios ya están en el repo; el parche del turno es para revisarlos (o revertirlos).
     const patch = direct ? changes.turnPatch : changes.cumulativePatch;
+    const convDbPath = conversationId ? path.join(cfg.agyHome, 'conversations', `${conversationId}.db`) : null;
+    const convDbBytes = convDbPath && fs.existsSync(convDbPath) ? fs.statSync(convDbPath).size : null;
     const run = {
       runId, session: name, turn, mode, isolation: session.isolation, root: session.root, preTree, postTree, revert: revertEntries,
-      kind: opts.kind ?? session.kind ?? null, repo: session.repo, ws: session.ws, conversationId,
+      kind: opts.kind ?? session.kind ?? null, repo: session.repo, ws: session.ws, conversationId, convDbBytes,
       newConversation: !resuming, status, error, warnings, model: model_, effectivePermission: log.toolPermission, sandbox: { requested: sandbox, effective: log.sandbox },
       wallMs: res.wallMs, exitCode: res.exitCode, abortReason: res.abortReason ?? null,
       quota: quotaBefore ? { before: quotaBefore, after: quotaAfter, delta, state: quotaState } : null, snapshotOmitted: session.snapshot?.omitted ?? 0,
-      agyReported: result ? { status: result.status, finished_reason: result.finished_reason ?? null, duration_seconds: result.duration_seconds ?? null, num_turns: result.num_turns ?? null, usage: result.usage ?? null } : null,
+      agyReported: result ? { status: result.status, finished_reason: result.finished_reason ?? null, duration_seconds: result.duration_seconds ?? null, num_turns: result.num_turns ?? null, usage: result.usage ?? null, turnUsage: stream.turnUsage ?? null } : null,
       toolCallCount: stream.toolCalls.length, toolCalls: stream.toolCalls, streamEvents: stream.events, report, reportIssues, verification, verifyCmd: null,
       changes: { files: changes.files, stat: changes.stat, turnPatch: changes.turnPatch, cumulativePatch: patch },
       patch, applyHint: !direct && patch && session.gitPrefix ? `git -C "${session.gitPrefix.top}" apply --3way ${session.gitPrefix.prefix ? `--directory="${session.gitPrefix.prefix.replace(/\/$/, '')}" ` : ''}"${patch}"` : null,
@@ -486,14 +502,18 @@ export async function delegate(cfg, opts) {
     fs.writeFileSync(path.join(runDir, 'compact.txt'), compact);
     appendLedger(cfg, {
       type: 'run', runId, session: name, turn, mode, isolation: session.isolation, kind: opts.kind ?? session.kind ?? null, model, modelActual: model_.verified ? model_.actual : null, tier: sel.tier, group: sel.group, modelVerified: model_.verified, modelLabels: labels, quotaDelta: delta,
-      conversationId, newConversation: !resuming, status, verdict: verification?.verdict ?? null,
+      conversationId, convDbBytes, newConversation: !resuming, status, verdict: verification?.verdict ?? null,
       findings: verification?.counts.findings ?? 0, corroborated: verification?.counts.corroborated ?? 0,
       changedFiles: changes.files.length, verifyExit: null, wallMs: res.wallMs,
-      agyUsage: result?.usage ?? null, promptChars: prompt.length, compactChars: compact.length, toolCalls: stream.toolCalls.length,
+      agyUsage: result?.usage ?? null, turnUsage: stream.turnUsage ?? null, promptChars: prompt.length, compactChars: compact.length, toolCalls: stream.toolCalls.length,
       warnings: warnings.length, outcome: null,
     });
     return { exitCode, compact, run };
   } finally {
+    // Si falló un prechequeo antes de lanzar agy (sin run.json ni agy.log), no dejar carpetas vacías en runs/.
+    if (!fs.existsSync(path.join(runDir, 'run.json')) && !fs.existsSync(path.join(runDir, 'agy.log'))) {
+      try { fs.rmSync(runDir, { recursive: true, force: true }); } catch { /* omitido */ }
+    }
     repoLock?.release();
     lock.release();
   }

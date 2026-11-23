@@ -129,12 +129,20 @@ const EXIT_CODE_RE = /Command exited with code (-?\d+)\./;
 // Gemini puede leer .env y configuración local (trabaja en el entorno real), pero los valores de
 // credenciales no deben acabar en resúmenes, run.json ni el ledger. Se ocultan los de claves con nombre
 // sensible (KEY=valor, "key": "valor") y los tokens con formato reconocible.
-const SECRET_KV_RE = /\b([A-Za-z0-9_.-]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIALS?|AUTHORIZATION)[A-Za-z0-9_.-]*)(["']?\s*[:=]\s*["']?)([^\s"',;]{4,})/gi;
+const SECRET_KV_RE = /\b([A-Za-z0-9_.-]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIALS?|AUTHORIZATION)[A-Za-z0-9_.-]*)(["']?\s*[:=]\s*["']?)([^\s"',;}\]]{4,})/gi;
 const SECRET_TOKEN_RE = /\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9_]{8,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bAIza[0-9A-Za-z_-]{30,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g;
+const NON_SECRET_VAL_RE = /^(?:true|false|null|undefined)$/i;
+const TOKEN_COUNT_KEY_RE = /(?:^|[_-])tokens$/i;
 export function redact(text) {
   if (typeof text !== 'string') return text;
-  return text.replace(SECRET_KV_RE, (_, k, sep) => `${k}${sep}[oculto]`).replace(SECRET_TOKEN_RE, '[oculto]');
+  return text.replace(SECRET_KV_RE, (m, k, sep, val) => {
+    // Evita corromper contadores numéricos (*_tokens en JSON de usage) o literales booleanos/null.
+    if (NON_SECRET_VAL_RE.test(val) || (TOKEN_COUNT_KEY_RE.test(k) && /^\d+$/.test(val))) return m;
+    return `${k}${sep}[oculto]`;
+  }).replace(SECRET_TOKEN_RE, '[oculto]');
 }
+
+const USAGE_KEYS = ['input_tokens', 'output_tokens', 'thinking_tokens', 'cache_read_tokens', 'total_tokens'];
 
 // Lee la salida stream-json: eventos NDJSON y un evento final de resultado.
 export function parseStream(text) {
@@ -153,8 +161,12 @@ export function parseStream(text) {
     else if (e && (e.type === 'result' || ('status' in e && 'conversation_id' in e))) result = e;
   }
   const calls = new Map();
+  const stepUsage = new Map();
   const visit = (o) => {
     if (!o || typeof o !== 'object') return;
+    if (o.step_index != null && o.usage && typeof o.usage === 'object' && typeof o.usage.total_tokens === 'number') {
+      stepUsage.set(o.step_index, o.usage);
+    }
     if (o.tool_info && typeof o.tool_info === 'object') {
       const ti = o.tool_info;
       const name = ti.name ?? ti.tool_name ?? ti.canonical_name ?? ti.tool ?? 'unknown';
@@ -173,7 +185,14 @@ export function parseStream(text) {
     for (const v of Array.isArray(o) ? o : Object.values(o)) visit(v);
   };
   events.forEach(visit);
-  return { events: events.length, parseErrors, result, toolCalls: [...calls.values()] };
+  let turnUsage = null;
+  if (stepUsage.size) {
+    turnUsage = Object.fromEntries(USAGE_KEYS.map((k) => [k, 0]));
+    for (const u of stepUsage.values()) {
+      for (const k of USAGE_KEYS) if (typeof u[k] === 'number') turnUsage[k] += u[k];
+    }
+  }
+  return { events: events.length, parseErrors, result, turnUsage, toolCalls: [...calls.values()] };
 }
 
 export function excerpt(v, n = 300) {

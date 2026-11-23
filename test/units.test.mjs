@@ -393,11 +393,38 @@ test('auditoría: cuota sin datos del grupo falla cerrado; mediana con número p
 });
 
 test('redact oculta valores de credenciales sin tocar el resto', () => {
-  const s = 'PAYMENT_API_KEY=sk_test_FAKE_should_never_reach_agent\nDB_PASSWORD: "hunter22"\nPORT=3000\n"apiKey": "abcd1234efgh"\ntoken ghp_abcdefghijklmnopqrstuvwxyz0123456789';
+  const s = 'PAYMENT_API_KEY=sk_test_FAKE_should_never_reach_agent\nDB_PASSWORD: "hunter22"\nPORT=3000\n"apiKey": "abcd1234efgh"\ntoken ghp_abcdefghijklmnopqrstuvwxyz0123456789\nAPI_TOKEN=123456';
   const out = redact(s);
-  assert.doesNotMatch(out, /sk_test_FAKE|hunter22|abcd1234efgh|ghp_abcdef/);
+  assert.doesNotMatch(out, /sk_test_FAKE|hunter22|abcd1234efgh|ghp_abcdef|123456/);
   assert.match(out, /PAYMENT_API_KEY=\[oculto\]/);
+  assert.match(out, /API_TOKEN=\[oculto\]/);
   assert.match(out, /PORT=3000/);
+
+  // Contadores *_tokens y booleanos/null en JSON no se corrompen: stream.jsonl sigue siendo JSON válido.
+  const jsonLine = JSON.stringify({ usage: { input_tokens: 18981, output_tokens: 704, cache_read_tokens: 36358, total_tokens: 19685 }, has_secret: true, token: null });
+  assert.deepEqual(JSON.parse(redact(jsonLine)), JSON.parse(jsonLine));
+});
+
+test('parseStream suma turnUsage por paso para no inflar tokens en conversaciones reanudadas', () => {
+  const realOk = parseStream(fs.readFileSync(new URL('./fixtures/real-stream-auto-ok-1.5.14.jsonl', import.meta.url), 'utf8'));
+  assert.deepEqual(realOk.turnUsage, realOk.result.usage);
+
+  // Conversación reanudada: result.usage trae millones acumulados; turnUsage refleja solo los pasos de este turno.
+  const resumed = parseStream([
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 500, state: 'DONE', usage: { input_tokens: 800, output_tokens: 200, thinking_tokens: 50, cache_read_tokens: 1000, total_tokens: 1000 } } }),
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 502, state: 'DONE', usage: { input_tokens: 400, output_tokens: 100, thinking_tokens: 20, cache_read_tokens: 500, total_tokens: 500 } } }),
+    JSON.stringify({ event: 'result', result: { conversation_id: 'c1', status: 'SUCCESS', response: '{}', usage: { input_tokens: 4900000, output_tokens: 100000, total_tokens: 5000000 } } }),
+  ].join('\n'));
+  assert.equal(resumed.turnUsage.total_tokens, 1500);
+  assert.equal(resumed.turnUsage.input_tokens, 1200);
+  const compact = renderCompact({
+    runId: 'r1', session: 's', conversationId: 'c1', newConversation: false, turn: 1, status: 'completed',
+    wallMs: 2000, model: { requested: 'm', verified: true, labels: ['Gemini 4 Neon (Medium)'], group: 'gemini' },
+    agyReported: { usage: resumed.result.usage, turnUsage: resumed.turnUsage },
+    toolCalls: [], toolCallCount: 0, report: null, verification: null, detailsCmd: 'show r1',
+  });
+  assert.match(compact, /1500 tokens agy \(turno\)/);
+  assert.doesNotMatch(compact, /5000000/);
 });
 
 test('checkEvidence verifica citas en otra rama/commit mediante ref opcional', () => {
