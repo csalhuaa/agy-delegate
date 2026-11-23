@@ -342,9 +342,13 @@ export async function delegate(cfg, opts) {
     const log = parseAgyLog(logText);
     const stream = parseStream(res.stdout);
     const result = stream.result;
-    // Herramientas que actúan fuera del snapshot (MCP de memoria, navegador, etc.): no rompen el aislamiento
-    // del repo, pero pueden sacar datos del workspace. Se señalan siempre.
-    const outside = outsideWorkspacePaths(stream.toolCalls, [session.ws]);
+    const conversationId = result?.conversation_id || log.sentTo[0] || null;
+    // Herramientas que actúan fuera del workspace (MCP de memoria, navegador, etc.): no rompen el aislamiento
+    // del repo, pero pueden sacar datos del workspace. Se señalan siempre, salvo salidas truncadas de la
+    // propia conversación de agy en brain/<convId>/.system_generated/.
+    const activeConv = conversationId || session.conversationId;
+    const allowedRoots = [session.ws, ...(activeConv ? [path.join(cfg.agyHome, 'brain', activeConv, '.system_generated')] : [])];
+    const outside = outsideWorkspacePaths(stream.toolCalls, allowedRoots);
     if (outside.length) warnings.push(`el agente usó rutas fuera del ${direct ? 'repo' : 'snapshot'}: ${outside.slice(0, 5).join(', ')}${outside.length > 5 ? '…' : ''}`);
     const external = stream.toolCalls.filter((c) => /mcp|engram|mem_|browser|chrome|firebase|url|web/i.test(c.name ?? ''));
     if (external.length) warnings.push(`el agente usó herramientas externas al workspace: ${[...new Set(external.map((c) => c.name))].join(', ')}`);
@@ -369,7 +373,6 @@ export async function delegate(cfg, opts) {
       changes = captureTurnChanges(session.ws, `turn ${turn} (${runId})`, runDir);
       postTree = treeSnapshot(session.root, runDir);
     }
-    const conversationId = result?.conversation_id || log.sentTo[0] || null;
 
     let status = 'completed';
     let error = null;

@@ -89,8 +89,9 @@ function stats(cfg) {
   const runs = entries.filter((e) => e.type === 'run');
   const groups = new Map();
   for (const r of runs) {
-    // Agrupa por el modelo que el log confirmó (variante incluida), no solo por el pedido.
-    const k = `${r.kind ?? '(sin etiqueta)'} · ${r.mode} · ${r.modelActual ?? r.model}`;
+    // Agrupa por el modelo que el log confirmó (variante incluida); también unifica registros previos a V1.1 con modelLabels.
+    const confirmed = r.modelActual ?? (r.modelVerified && r.modelLabels?.length ? [...new Set(r.modelLabels)].join(', ') : null);
+    const k = `${r.kind ?? '(sin etiqueta)'} · ${r.mode} · ${confirmed ?? r.model}`;
     const g = groups.get(k) ?? { runs: 0, completed: 0, corroborated: 0, partial: 0, unsupported: 0, accepted: 0, rework: 0, rejected: 0, pending: 0, wall: [], quota: [] };
     const qd = r.quotaDelta?.['5h'] ?? r.quotaDelta?.weekly;
     if (qd != null) g.quota.push(qd);

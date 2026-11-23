@@ -6,9 +6,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { parseAgyLog, parseStream, redact } from '../src/agy.mjs';
-import { extractReport, verifyReport, renderCompact } from '../src/report.mjs';
+import { extractReport, verifyReport, renderCompact, checkEvidence } from '../src/report.mjs';
 import { denyReason, fingerprint, diffFingerprints, git } from '../src/snapshot.mjs';
 import { sanitizedEnv } from '../src/config.mjs';
+import { outsideWorkspacePaths } from '../src/permissions.mjs';
 import { treeSnapshot, treeDiffEntries, gitState, revertTurn, repoRoot, saveRevertData } from '../src/tree.mjs';
 import { quotaCheck } from '../src/models.mjs';
 import { median } from '../src/store.mjs';
@@ -397,4 +398,88 @@ test('redact oculta valores de credenciales sin tocar el resto', () => {
   assert.doesNotMatch(out, /sk_test_FAKE|hunter22|abcd1234efgh|ghp_abcdef/);
   assert.match(out, /PAYMENT_API_KEY=\[oculto\]/);
   assert.match(out, /PORT=3000/);
+});
+
+test('checkEvidence verifica citas en otra rama/commit mediante ref opcional', () => {
+  const r = tmpRepo();
+  try {
+    r.w('a.js', 'export const x = 1;\n');
+    r.g('add', '-A'); r.g('commit', '-qm', 'main');
+    r.g('checkout', '-qb', 'feat/rama-pr');
+    r.w('a.js', 'export const x = 2;\nexport const bug = true;\n');
+    r.w('solo-rama.js', 'export function nueva() {\n  return 42;\n}\n');
+    r.g('add', '-A'); r.g('commit', '-qm', 'pr');
+    r.g('checkout', '-q', '-');
+
+    // En el árbol de trabajo (main) no existen esos cambios, pero con ref sí se verifican.
+    assert.equal(checkEvidence(r.dir, { path: 'a.js', line: 2, quote: 'export const bug = true;' }), 'quote_not_found');
+    assert.equal(checkEvidence(r.dir, { path: 'a.js', ref: 'feat/rama-pr', line: 2, quote: 'export const bug = true;' }), 'verified');
+    assert.equal(checkEvidence(r.dir, { path: 'solo-rama.js', ref: 'feat/rama-pr', line: 2, quote: 'return 42;' }), 'verified');
+    assert.equal(checkEvidence(r.dir, { path: 'no-existe.js', ref: 'feat/rama-pr', line: 1, quote: 'abc' }), 'missing_file');
+    assert.equal(checkEvidence(r.dir, { path: 'a.js', ref: 'rama-inexistente', line: 1, quote: 'export' }), 'bad_ref');
+    assert.equal(checkEvidence(r.dir, { path: 'a.js', ref: '--textconv', line: 1, quote: 'export' }), 'bad_ref');
+    assert.equal(checkEvidence(r.dir, { path: 'a.js', ref: 'HEAD..feat/rama-pr', line: 1, quote: 'export' }), 'bad_ref');
+    assert.equal(checkEvidence(r.dir, { path: '../../etc/passwd', ref: 'feat/rama-pr', line: 1, quote: 'root' }), 'outside_workspace');
+
+    const rep = {
+      status: 'completed', summary: 'ok', changes: [], commands_run: [], tests: [], uncertainties: [], next_steps: [],
+      findings: [{ claim: 'bug en PR', confidence: 'high', evidence: [{ path: 'solo-rama.js', ref: 'feat/rama-pr', line: 2, quote: 'return 42;' }] }],
+    };
+    const v = verifyReport({ report: rep, ws: r.dir, mode: 'read', actualChanges: { files: [] }, toolCalls: [], verifyCmd: null });
+    assert.equal(v.verdict, 'corroborated');
+    assert.equal(v.findings[0].evidence[0].ref, 'feat/rama-pr');
+    const compact = renderCompact({
+      runId: 'r1', session: 's', conversationId: 'c', newConversation: true, turn: 1, status: 'completed',
+      wallMs: 1000, model: { requested: 'm', verified: true, labels: ['Gemini 4 Neon (Medium)'], group: 'gemini' },
+      toolCalls: [], toolCallCount: 0, report: rep, verification: v, detailsCmd: 'show r1',
+    });
+    assert.match(compact, /feat\/rama-pr:solo-rama\.js:2/);
+  } finally {
+    fs.rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
+test('verifyReport tolera separadores omitidos y elipsis fieles sin aceptar comandos inventados', () => {
+  const ws = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const toolCalls = [
+    { name: 'run_command', params: { CommandLine: 'git show origin/main:a.sql; echo "=== SEP ==="; git show origin/main:b.ts' }, status: 'DONE', exitCode: 0 },
+    { name: 'run_command', params: { CommandLine: '.venv/Scripts/python.exe -c "\nfrom normape import _heading_number\nprint(_heading_number())\n"' }, status: 'DONE', exitCode: 0 },
+    { name: 'run_command', params: { CommandLine: '.venv/Scripts/python.exe -m pytest -q tests/test_a.py tests/test_b.py' }, status: 'DONE', exitCode: 0 },
+    { name: 'run_command', params: { CommandLine: 'git diff origin/main...origin/feat/real' }, status: 'DONE', exitCode: 0 },
+  ];
+  const rep = {
+    status: 'completed', summary: 'ok', changes: [], tests: [], uncertainties: [], next_steps: [],
+    findings: [{ claim: 'c', confidence: 'high', evidence: [{ path: 'src/agy.mjs', line: 1, quote: 'Ejecución de agy' }] }],
+    commands_run: [
+      { command: 'git show origin/main:a.sql; git show origin/main:b.ts', exit_code: 0 },
+      { command: '.venv/Scripts/python.exe -c "... _heading_number ..."', exit_code: 0 },
+      { command: '.venv/Scripts/python.exe -m pytest -q ...', exit_code: 0 },
+      { command: 'git diff origin/main...origin/feat/real', exit_code: 0 },
+      // Inventados / manipulados: deben seguir saliendo not_observed.
+      { command: 'git show origin/main:a.sql; git show origin/main:inventado.ts', exit_code: 0 },
+      { command: 'git diff origin/main...origin/feat/falsa', exit_code: 0 },
+      { command: '.venv ... pytest', exit_code: 0 },
+      { command: 'npm test', exit_code: 0 },
+    ],
+  };
+  const v = verifyReport({ report: rep, ws, mode: 'read', actualChanges: { files: [] }, toolCalls, verifyCmd: null });
+  assert.deepEqual(v.commands.map((c) => c.check), [
+    'observed', 'observed', 'observed', 'observed',
+    'not_observed', 'not_observed', 'not_observed', 'not_observed',
+  ]);
+});
+
+test('outsideWorkspacePaths ignora salidas generadas de la propia conversación y señala otras rutas', () => {
+  const repo = 'D:\\mi-repo';
+  const convOut = 'C:\\Users\\LENOVO\\.gemini\\antigravity-cli\\brain\\conv-1\\.system_generated';
+  const calls = [
+    { name: 'read_file', params: { Path: `${convOut}\\steps\\12\\output.txt` } },
+    { name: 'read_file', params: { Path: 'C:\\Users\\LENOVO\\.gemini\\antigravity-cli\\brain\\conv-2\\.system_generated\\steps\\1\\output.txt' } },
+    { name: 'read_file', params: { Path: 'D:\\otro-repo\\README.md' } },
+  ];
+  const out = outsideWorkspacePaths(calls, [repo, convOut]);
+  assert.equal(out.length, 2);
+  assert.ok(out.some((p) => p.includes('conv-2')));
+  assert.ok(out.some((p) => p.includes('otro-repo')));
+  assert.ok(!out.some((p) => p.includes('conv-1')));
 });

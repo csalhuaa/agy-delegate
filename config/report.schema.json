@@ -19,6 +19,7 @@
               "required": ["path", "line", "quote"],
               "properties": {
                 "path": { "type": "string", "description": "Ruta relativa a la raíz del workspace." },
+                "ref": { "type": "string", "description": "Opcional: rama o commit git (p. ej. origin/feat/x) si el archivo se leyó con git diff/show y no está en el árbol de trabajo." },
                 "line": { "type": "integer" },
                 "quote": { "type": "string", "description": "Texto copiado literalmente del archivo (1-3 líneas, máx. 200 caracteres)." }
               }

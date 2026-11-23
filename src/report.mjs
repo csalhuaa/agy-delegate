@@ -4,6 +4,7 @@
 // observadas en el stream de agy, comando de verificación ejecutado aquí).
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { redact } from './agy.mjs';
 
 export function buildPrompt({ mode, task, turn, isolation = 'direct', omittedCount, refreshedFiles, adoptedFrom, verifyFeedback }) {
@@ -31,8 +32,8 @@ export function buildPrompt({ mode, task, turn, isolation = 'direct', omittedCou
   if (refreshedFiles?.length) lines.push(`${direct ? 'Files changed in the repository since your last turn (by the reviewer or the user; re-read them before relying on what you saw)' : 'The workspace was refreshed from the real repository. Files changed since your last turn'}: ${refreshedFiles.slice(0, 50).join(', ')}${refreshedFiles.length > 50 ? ' …' : ''}`);
   lines.push(
     'RULES:',
-    '- Every finding needs evidence: path relative to the workspace root, line number, and a quote copied VERBATIM from that file (1-3 lines, max 200 chars). Findings without verifiable evidence are discarded.',
-    '- commands_run and tests must list ONLY commands you actually executed in this turn, with their real exit code. If you did not run tests, use result "not_run". Never invent output.',
+    '- Every finding needs evidence: path relative to the workspace root, line number, and a quote copied VERBATIM from that file (1-3 lines, max 200 chars). If citing a git branch/commit other than the working tree (via git diff/show), set optional "ref" (e.g. "origin/feat/x"). Findings without verifiable evidence are discarded.',
+    '- commands_run and tests must list ONLY commands you actually executed in this turn, copying the exact CommandLine (or an exact contiguous prefix for long inline scripts, without summarizing with "..." or omitting intermediate commands), with their real exit code. If you did not run tests, use result "not_run". Never invent output.',
     '- Put anything you could not verify in "uncertainties".',
     '- Be concise: no file dumps, summary of at most 4 sentences. Stay within the task scope and stop when done.',
     '- Write text fields in the same language as the task.',
@@ -87,6 +88,20 @@ export function extractReport(result) {
 
 const norm = (s) => String(s).replace(/\s+/g, ' ').trim();
 const normPath = (p) => String(p).replace(/\\/g, '/').replace(/^\.\//, '');
+const SAFE_REF_RE = /^[A-Za-z0-9_][A-Za-z0-9._/^~@-]{0,199}$/;
+
+function readGitFile(ws, ref, rel) {
+  if (!SAFE_REF_RE.test(ref) || ref.includes('..') || ref.includes('@{')) return { error: 'bad_ref' };
+  try {
+    const text = execFileSync('git', ['show', `${ref}:${rel}`], {
+      cwd: ws, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+    });
+    return { text };
+  } catch (e) {
+    const msg = String(e.stderr ?? '');
+    return { error: /unknown revision|bad revision|invalid object name|not a valid object name/i.test(msg) ? 'bad_ref' : 'missing_file' };
+  }
+}
 
 export function checkEvidence(ws, ev) {
   const rel = normPath(ev.path ?? '');
@@ -94,7 +109,14 @@ export function checkEvidence(ws, ev) {
   const abs = path.resolve(ws, rel);
   if (!abs.startsWith(path.resolve(ws) + path.sep)) return 'outside_workspace';
   let text;
-  try { text = fs.readFileSync(abs, 'utf8'); } catch { return 'missing_file'; }
+  const ref = typeof ev.ref === 'string' ? ev.ref.trim() : '';
+  if (ref) {
+    const r = readGitFile(ws, ref, rel);
+    if (r.error) return r.error;
+    text = r.text;
+  } else {
+    try { text = fs.readFileSync(abs, 'utf8'); } catch { return 'missing_file'; }
+  }
   const q = norm(ev.quote ?? '');
   if (q.length < 3) return 'no_quote';
   const fileLines = text.split(/\r?\n/);
@@ -106,12 +128,39 @@ export function checkEvidence(ws, ev) {
   return norm(text).includes(q) ? 'verified_elsewhere' : 'quote_not_found';
 }
 
+function matchesText(haystack, needle) {
+  if (!needle) return false;
+  if (haystack.includes(needle)) return true;
+  if (/\.{3}|…/.test(needle)) {
+    const parts = needle.split(/\s*(?:\.{3}|…)\s*/).map((s) => s.trim()).filter((s) => s.length >= 4);
+    if (!parts.length || parts[0].length < 12) return false;
+    if (parts.length === 1) return haystack.startsWith(parts[0]);
+    let pos = 0;
+    for (const p of parts) {
+      const i = haystack.indexOf(p, pos);
+      if (i < 0) return false;
+      pos = i + p.length;
+    }
+    return true;
+  }
+  // Comando compuesto (p. ej. `cmd1; echo "---"; cmd2` resumido como `cmd1; cmd2`): exige todos los tramos en orden.
+  const parts = needle.split(/\s*(?:;|&&)\s*/).map((s) => s.trim()).filter(Boolean);
+  if (parts.length < 2) return false;
+  let pos = 0;
+  for (const p of parts) {
+    const i = haystack.indexOf(p, pos);
+    if (i < 0) return false;
+    pos = i + p.length;
+  }
+  return true;
+}
+
 const OK_EVIDENCE = new Set(['verified', 'verified_elsewhere']);
 const OK_CMD = new Set(['observed', 'unknown', 'n/a']);
 
 export function verifyReport({ report, ws, mode, actualChanges, toolCalls, verifyCmd }) {
   const findings = report.findings.map((f, i) => {
-    const ev = f.evidence.map((e) => ({ path: e.path, line: e.line, check: checkEvidence(ws, e) }));
+    const ev = f.evidence.map((e) => ({ path: e.path, ...(e.ref ? { ref: e.ref } : {}), line: e.line, check: checkEvidence(ws, e) }));
     const ok = ev.some((e) => OK_EVIDENCE.has(e.check));
     return { id: `F${i + 1}`, claim: f.claim, confidence: f.confidence, status: ok ? 'corroborated' : 'unsupported', evidence: ev };
   });
@@ -126,13 +175,18 @@ export function verifyReport({ report, ws, mode, actualChanges, toolCalls, verif
 
   // ¿Se observaron en el stream de agy los comandos que el agente dice haber ejecutado?
   // Solo cuentan como terminadas las llamadas en DONE (o sin estado, formatos antiguos).
-  const indexed = toolCalls.map((call) => ({ call, text: norm(JSON.stringify(call.params ?? '')) }));
+  const indexed = toolCalls.map((call) => {
+    const rawCmd = typeof call.params?.CommandLine === 'string' ? call.params.CommandLine : typeof call.params?.command === 'string' ? call.params.command : null;
+    return { call, cmdText: rawCmd != null ? norm(rawCmd) : null, jsonText: norm(JSON.stringify(call.params ?? '')) };
+  });
   const isDone = (c) => c.status == null || c.status === 'DONE';
   const matchCmd = (cmd, checkExit) => {
     if (!toolCalls.length) return { check: 'unknown', observedExit: null };
     const n = norm(cmd);
     const esc = JSON.stringify(n).slice(1, -1);
-    const matches = indexed.filter((x) => x.text.includes(n) || x.text.includes(esc)).map((x) => x.call);
+    const matches = indexed
+      .filter((x) => (x.cmdText != null && matchesText(x.cmdText, n)) || matchesText(x.jsonText, n) || x.jsonText.includes(esc))
+      .map((x) => x.call);
     if (!matches.length) return { check: 'not_observed', observedExit: null };
     const done = matches.filter(isDone);
     if (done.length) {
@@ -207,7 +261,7 @@ export function renderCompact(run) {
     L.push('hallazgos:');
     for (const f of v.findings.slice(0, 8)) {
       const e = f.evidence.find((x) => OK_EVIDENCE.has(x.check)) ?? f.evidence[0];
-      L.push(` [${MARK[f.status]}] ${f.id} (${f.confidence}) ${clip(f.claim, 220)}${e ? ` — ${e.path}:${e.line ?? '?'}${OK_EVIDENCE.has(e.check) ? '' : ` [${e.check}]`}` : ' — sin evidencia'}`);
+      L.push(` [${MARK[f.status]}] ${f.id} (${f.confidence}) ${clip(f.claim, 220)}${e ? ` — ${e.ref ? `${e.ref}:` : ''}${e.path}:${e.line ?? '?'}${OK_EVIDENCE.has(e.check) ? '' : ` [${e.check}]`}` : ' — sin evidencia'}`);
     }
     if (v.findings.length > 8) L.push(` … ${v.findings.length - 8} más`);
   }

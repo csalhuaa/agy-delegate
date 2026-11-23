@@ -797,4 +797,30 @@ describe('V1: sandbox, rendimiento y skill', () => {
     assert.equal(cli(sb, ['skill', 'uninstall'], env).code, 6);
     assert.equal(fs.readFileSync(path.join(dir, 'agy-delegate', 'SKILL.md'), 'utf8'), 'mía');
   });
+
+  test('precisión: ignora brain/<conv>/.system_generated y stats unifica registros previos a V1.1', () => {
+    const sb = sandbox();
+    const conv = '33333333-3333-4333-8333-333333333333';
+    fs.mkdirSync(path.join(sb.agyHome, 'conversations'), { recursive: true });
+    fs.writeFileSync(path.join(sb.agyHome, 'conversations', `${conv}.db`), '');
+    const ownOut = path.join(sb.agyHome, 'brain', conv, '.system_generated', 'steps', '1', 'output.txt');
+    const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'p1', '--conversation', conv, '--kind', 'review', '--task', 'x'], {
+      FAKE_AGY_REPORT: goodReport(),
+      FAKE_AGY_TOOLCALLS: JSON.stringify([{ name: 'read_file', parameters: { Path: ownOut } }]),
+    });
+    assert.equal(r.code, 0, r.out + r.err);
+    assert.doesNotMatch(r.out, /rutas fuera del repo/, 'la salida truncada de la propia conversación no es fuga');
+
+    // Registro antiguo sin modelActual pero con modelVerified + modelLabels debe agruparse con el nuevo.
+    const legacy = {
+      ts: new Date().toISOString(), type: 'run', runId: 'r-legacy', session: 'old', turn: 1, mode: 'read',
+      kind: 'review', model: 'gemini-4-neon-medium', modelVerified: true, modelLabels: ['Gemini 4 Neon (Medium)'],
+      status: 'completed', verdict: 'corroborated', wallMs: 50000, quotaDelta: { '5h': 0.01 },
+    };
+    fs.appendFileSync(path.join(sb.state, 'ledger.jsonl'), `${JSON.stringify(legacy)}\n`);
+    const st = cli(sb, ['stats']);
+    assert.equal(st.code, 0);
+    assert.match(st.out, /review · read · Gemini 4 Neon \(Medium\): 2 ejec/);
+    assert.doesNotMatch(st.out, /gemini-4-neon-medium/);
+  });
 });
