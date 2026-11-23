@@ -8,9 +8,10 @@ import os from 'node:os';
 import { loadConfig, sanitizedEnv, ROOT } from '../src/config.mjs';
 import { buildAgySettings } from '../src/permissions.mjs';
 import { delegate, storeUsage, verifySession, revertRun } from '../src/delegate.mjs';
+import { repoRoot } from '../src/tree.mjs';
 import { killTree, isAlive } from '../src/agy.mjs';
 import { queryUsage, quotaCheck, pct } from '../src/models.mjs';
-import { BridgeError, EXIT, readJson, loadSession, readLock, readLedger, appendLedger, checkName, median } from '../src/store.mjs';
+import { BridgeError, EXIT, UUID_RE, readJson, loadSession, readLock, readLedger, appendLedger, checkName, median } from '../src/store.mjs';
 
 const HELP = `agy-bridge — delega tareas a Antigravity (Gemini) en el repo real (modo directo, por defecto)
 
@@ -28,7 +29,7 @@ const HELP = `agy-bridge — delega tareas a Antigravity (Gemini) en el repo rea
   show     RUN_ID [--section summary|findings|changes|commands|uncertainties|next|patch|raw|prompt]
   outcome  RUN_ID --result accepted|rework|rejected [--note TEXTO]
   quota    estado de cuota por grupo (agy -p /usage, sin gastar cuota)
-  sessions | stats | prune [--keep N] [--dry-run] | cancel --session N | drop --session N | doctor
+  sessions [--repo DIR] | stats | prune [--keep N] [--dry-run] | cancel --session N | drop --session N [--delete-conv] | doctor
   skill    install | uninstall | status   skill personal de Claude Code (unión a skill/agy-delegate)
 
 Modelo: --model > --tier > tabla kinds de config/models.json > modo. --allow-argon autoriza usar
@@ -41,7 +42,7 @@ const OPTIONS = {
   'verify-timeout': { type: 'string' }, kind: { type: 'string' }, exclude: { type: 'string', multiple: true },
   link: { type: 'string', multiple: true }, conversation: { type: 'string' }, refresh: { type: 'boolean' }, 'allow-stale': { type: 'boolean' },
   'force-turn': { type: 'boolean' }, section: { type: 'string' }, result: { type: 'string' }, note: { type: 'string' },
-  keep: { type: 'string' }, 'dry-run': { type: 'boolean' },
+  keep: { type: 'string' }, 'dry-run': { type: 'boolean' }, 'delete-conv': { type: 'boolean' },
   json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
 };
 
@@ -311,10 +312,26 @@ async function main(argv) {
     }
     case 'sessions': {
       if (!fs.existsSync(cfg.sessionsDir)) { console.log('(sin sesiones)'); return EXIT.ok; }
-      for (const f of fs.readdirSync(cfg.sessionsDir).filter((x) => x.endsWith('.json') && !x.endsWith('.fingerprint.json'))) {
-        const s = readJson(path.join(cfg.sessionsDir, f));
+      const filterTargets = new Set();
+      if (values.repo) {
+        const resolved = path.resolve(values.repo);
+        filterTargets.add(resolved.toLowerCase());
+        const root = repoRoot(resolved);
+        if (root) filterTargets.add(root.toLowerCase());
+      }
+      const list = fs.readdirSync(cfg.sessionsDir)
+        .filter((x) => x.endsWith('.json') && !x.endsWith('.fingerprint.json'))
+        .map((f) => readJson(path.join(cfg.sessionsDir, f)))
+        .filter((s) => !filterTargets.size || filterTargets.has(path.resolve(s.repo ?? '').toLowerCase()) || filterTargets.has(path.resolve(s.root ?? '').toLowerCase()))
+        .sort((a, b) => Date.parse(b.updatedAt ?? b.createdAt ?? 0) - Date.parse(a.updatedAt ?? a.createdAt ?? 0));
+      if (!list.length) { console.log(values.repo ? `(sin sesiones para ${path.resolve(values.repo)})` : '(sin sesiones)'); return EXIT.ok; }
+      const fmtSize = (b) => (b == null ? '-' : b >= 1024 * 1024 ? `${(b / (1024 * 1024)).toFixed(1)} MB` : `${Math.round(b / 1024)} KB`);
+      for (const s of list) {
         const lock = readLock(cfg, s.name);
-        console.log(`${s.name}\t${s.mode}\t${s.isolation ?? 'copy'}\tturnos=${s.turns}\tconv=${s.conversationId ?? '-'}\t${lock ? `EN USO pid ${lock.pid}\t` : ''}${s.repo}`);
+        const dbPath = s.conversationId ? path.join(cfg.agyHome, 'conversations', `${s.conversationId}.db`) : null;
+        const dbSize = dbPath && fs.existsSync(dbPath) ? fs.statSync(dbPath).size : null;
+        const ts = (s.updatedAt ?? s.createdAt ?? '').slice(0, 16).replace('T', ' ') || '-';
+        console.log(`${s.name}\t${s.mode}\t${s.isolation ?? 'copy'}\tturnos=${s.turns}\tdb=${fmtSize(dbSize)}\t${ts}\tconv=${s.conversationId ?? '-'}${s.adopted ? ' (adoptada)' : ''}\t${lock ? `EN USO pid ${lock.pid}\t` : ''}${s.repo}`);
       }
       return EXIT.ok;
     }
@@ -340,11 +357,21 @@ async function main(argv) {
       const s = loadSession(cfg, checkName(values.session));
       if (!s) throw new BridgeError('session_missing', 'No existe esa sesión', EXIT.usage);
       if (readLock(cfg, s.name)) throw new BridgeError('session_busy', 'La sesión está en uso', EXIT.conflict);
+      if (values['delete-conv'] && s.adopted) {
+        throw new BridgeError('adopted_conversation', `No se borra el .db de la conversación adoptada ${s.conversationId ?? ''} (creada fuera del puente). Ejecuta drop sin --delete-conv para quitar solo la sesión del puente.`, EXIT.conflict);
+      }
       // Solo se borra la COPIA de una sesión en modo copia; en modo directo el workspace es el repo real.
       const copyWs = (s.isolation ?? 'copy') === 'copy' && path.resolve(s.ws).toLowerCase().startsWith(path.resolve(cfg.workspacesDir).toLowerCase() + path.sep);
       if (copyWs) fs.rmSync(s.ws, { recursive: true, force: true });
       for (const suf of ['.json', '.fingerprint.json']) fs.rmSync(path.join(cfg.sessionsDir, s.name + suf), { force: true });
-      console.log(`Sesión ${s.name} eliminada${copyWs ? ' junto con su copia' : ' (el repo no se toca)'}; la conversación ${s.conversationId ?? '-'} sigue en agy.`);
+      let convMsg = `la conversación ${s.conversationId ?? '-'} sigue en agy`;
+      if (values['delete-conv'] && s.conversationId && UUID_RE.test(s.conversationId)) {
+        const db = path.join(cfg.agyHome, 'conversations', `${s.conversationId}.db`);
+        const existed = fs.existsSync(db);
+        for (const ext of ['', '-wal', '-shm']) fs.rmSync(`${db}${ext}`, { force: true });
+        convMsg = existed ? `conversación ${s.conversationId} eliminada de agy` : `la conversación ${s.conversationId} ya no existía en agy`;
+      }
+      console.log(`Sesión ${s.name} eliminada${copyWs ? ' junto con su copia' : ' (el repo no se toca)'}; ${convMsg}.`);
       return EXIT.ok;
     }
     case 'doctor': console.log(doctor(cfg)); return EXIT.ok;

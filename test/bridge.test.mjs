@@ -864,4 +864,42 @@ describe('V1: sandbox, rendimiento y skill', () => {
     assert.deepEqual(fs.readdirSync(path.join(sb.state, 'runs')), [session(sb, 'big').lastRunId]);
     assert.equal(ledger(sb).filter((e) => e.type === 'run').length, 2, 'ledger.jsonl intacto');
   });
+
+  test('sessions --repo filtra por proyecto y muestra tamaño .db; drop --delete-conv respeta conversaciones adoptadas', () => {
+    const sb = sandbox();
+    const otherRepo = path.join(sb.root, 'otro');
+    fs.mkdirSync(otherRepo, { recursive: true });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'init', '-q'], { cwd: otherRepo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(otherRepo, 'a.txt'), 'a\n');
+
+    // Sesión creada por el puente en sb.repo
+    assert.equal(cli(sb, ['start', '--repo', sb.repo, '--session', 's-own', '--task', 'x'], { FAKE_AGY_REPORT: goodReport() }).code, 0);
+    const ownConv = session(sb, 's-own').conversationId;
+    const ownDb = path.join(sb.agyHome, 'conversations', `${ownConv}.db`);
+    fs.writeFileSync(ownDb, Buffer.alloc(4096));
+
+    // Sesión adoptada en otherRepo
+    const adoptedId = '55555555-5555-4555-8555-555555555555';
+    const adoptedDb = path.join(sb.agyHome, 'conversations', `${adoptedId}.db`);
+    fs.writeFileSync(adoptedDb, Buffer.alloc(8192));
+    assert.equal(cli(sb, ['start', '--repo', otherRepo, '--session', 's-ext', '--conversation', adoptedId, '--task', 'x'], { FAKE_AGY_REPORT: goodReport() }).code, 0);
+
+    // sessions --repo filtra correctamente (incluso pasando subdirectorio src/) y muestra tamaño .db
+    const filtered = cli(sb, ['sessions', '--repo', path.join(sb.repo, 'src')]);
+    assert.equal(filtered.code, 0, filtered.err);
+    assert.match(filtered.out, /s-own\t.*db=4 KB/);
+    assert.doesNotMatch(filtered.out, /s-ext/);
+
+    // drop --delete-conv sobre conversación adoptada: rechazado y .db intacto
+    const badDrop = cli(sb, ['drop', '--session', 's-ext', '--delete-conv']);
+    assert.equal(badDrop.code, 6);
+    assert.match(badDrop.err, /adopted_conversation/);
+    assert.ok(fs.existsSync(adoptedDb), 'el .db de una conversación adoptada no se borra');
+
+    // drop --delete-conv sobre conversación creada por el puente: borra sesión y .db
+    const okDrop = cli(sb, ['drop', '--session', 's-own', '--delete-conv']);
+    assert.equal(okDrop.code, 0, okDrop.err);
+    assert.match(okDrop.out, /eliminada de agy/);
+    assert.ok(!fs.existsSync(ownDb), 'el .db creado por el puente sí se borra con --delete-conv');
+  });
 });

@@ -11,12 +11,12 @@ un colaborador de confianza y competente. Investiga, edita, refactoriza, depura 
 permisos nativos de Antigravity (Auto). Tú recibes un resumen compacto con evidencias comprobadas y el diff
 exacto de lo que cambió en ese turno.
 
-## Cuándo delegar (decídelo tú, sin que te lo pidan)
-Antes de empezar una tarea sustancial, decide en un momento si Gemini puede hacerla entera o una parte. Delega
-cuando entregarle el trabajo te ahorre esfuerzo sustancial y puedas describirlo sin depender de esta
-conversación. Por ejemplo:
-- localizar la causa de un bug, entender un módulo o trazar un flujo por muchos archivos;
-- implementar una funcionalidad o un refactor bien definido, incluido hacer pasar sus pruebas;
+## Cuándo delegar (delega por defecto en tareas no triviales)
+El objetivo del usuario es **ahorrar cuota de Claude aunque Gemini tarde 2–5 min más**. No te quedes una tarea solo
+porque puedas terminarla más rápido: antes de empezar una tarea sustancial, delega por defecto la tarea entera o su
+parte autocontenida si puedes describirla en un brief claro sin depender de esta conversación:
+- localizar la causa de un bug, entender un módulo o trazar un flujo por varios archivos (≥4 archivos);
+- implementar una funcionalidad o un refactor bien definido (≥2–3 archivos o un módulo + sus pruebas);
 - escribir o ampliar pruebas, migraciones mecánicas o cambios repetitivos por el código;
 - ciclos de ejecutar, leer el error y corregir;
 - **revisión independiente** de un cambio complejo que hiciste tú, antes de darlo por terminado. Usa `--kind review`
@@ -64,10 +64,13 @@ EOF
 - Seguimiento en la misma conversación: `$B continue --session <nombre> --task-file - <<'EOF' … EOF`.
 - Conversación de Antigravity existente (el usuario te da un ID): `$B start --repo "<ruta>" --session <nombre>
   --conversation <ID> --task-file - …`. Gemini continúa con su historial y en el mismo directorio.
-- **Control de coste del historial:** una sesión por tarea o PR independiente. Evita adoptar conversaciones largas
+- **Ciclo de vida de sesiones (una sesión = una tarea/PR):** antes de crear una sesión nueva, consulta
+  `$B sessions --repo "<ruta>"` para ver sesiones abiertas de ese proyecto, su tamaño `.db` y su actividad; usa
+  `continue` si sigues la misma tarea/PR, y `start` si es una tarea nueva. Evita adoptar conversaciones largas
   (>15 MB en agy; >50 MB se bloquean salvo `--force-turn`) o encadenar varios PRs distintos en el mismo historial:
   el contexto acumulado multiplica tiempo y cuota. Si necesitas continuidad desde una conversación muy grande, empieza
-  una sesión nueva con un brief resumido.
+  una sesión nueva con un brief resumido. No ejecutes `drop` por tu cuenta; el usuario limpia cuando quiera con
+  `$B drop --session <nombre>` (o `--delete-conv` para borrar también el `.db` de chats creados por el puente).
 - Di al usuario en una línea que delegas y por qué; al terminar, resume el resultado con tus palabras.
 
 ## Revisar (proporcional al riesgo y al alcance)
