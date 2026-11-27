@@ -61,7 +61,11 @@ export function loadConfig(env = process.env) {
     let data = JSON.parse(fs.readFileSync(path.join(ROOT, 'config', name), 'utf8'));
     const userFile = path.join(configDir, name);
     if (fs.existsSync(userFile)) {
-      data = deepMerge(data, JSON.parse(fs.readFileSync(userFile, 'utf8')));
+      // "$replace": claves que sustituyen por completo a las del paquete en lugar de fusionarse
+      // (init lo usa para groups/tiers/fallback: un plan sin Argon no debe heredar el grupo Argon).
+      const { $replace = [], ...user } = JSON.parse(fs.readFileSync(userFile, 'utf8'));
+      data = deepMerge(data, user);
+      for (const k of $replace) if (k in user) data[k] = user[k];
       userConfigFiles.push(userFile);
     }
     return data;

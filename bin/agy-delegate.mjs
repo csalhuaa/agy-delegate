@@ -11,12 +11,13 @@ import { delegate, storeUsage, verifySession, revertRun } from '../src/delegate.
 import { repoRoot } from '../src/tree.mjs';
 import { killTree, isAlive } from '../src/agy.mjs';
 import { queryUsage, quotaCheck, pct } from '../src/models.mjs';
+import { parseModelList, buildPolicy } from '../src/discover.mjs';
 import { BridgeError, EXIT, UUID_RE, readJson, loadSession, readLock, readLedger, appendLedger, checkName, median } from '../src/store.mjs';
 
 const HELP = `agy-delegate — delega tareas a Antigravity (Gemini) en el repo real (modo directo, por defecto)
 
   start    --repo DIR (--task TEXTO | --task-file F|-) [--session N] [--mode read|write]
-           [--kind ETIQUETA] [--tier light|standard|deep|argon] [--model ID] [--allow-argon]
+           [--kind ETIQUETA] [--tier light|standard|deep|argon] [--model ID] [--allow-fallback]
            [--timeout S] [--conversation ID]
            (--conversation: continúa una conversación existente de agy, p. ej. creada en tu Antigravity)
            [--isolation direct|copy]   copy: copia desechable (paralelismo o repos sin git)
@@ -31,15 +32,18 @@ const HELP = `agy-delegate — delega tareas a Antigravity (Gemini) en el repo r
            (--close: al dar por cerrada la tarea/PR, limpia la sesión y su .db si lo creó el puente)
   quota    estado de cuota por grupo (agy -p /usage, sin gastar cuota)
   sessions [--repo DIR] | stats | prune [--keep N] [--dry-run] | cancel --session N | drop --session N [--delete-conv] | doctor
+  init     [--dry-run] [--force]   detecta tus modelos (agy models) y grupos de cuota (/usage) y genera
+           tu política de modelos en la configuración de usuario (sin gastar cuota)
   skill    install | uninstall | status   skill personal de Claude Code (enlace en dev o copia de skill/agy-delegate)
 
-Modelo: --model > --tier > tabla kinds de config/models.json > modo. --allow-argon autoriza usar
-Argon SOLO si el grupo Gemini principal está bajo umbral. Claude/GPT nunca.
+Modelo: --model > --tier > tabla kinds de la política > modo. --allow-fallback autoriza usar el tier
+alternativo con cuota propia (p. ej. Argon) SOLO si el grupo principal está bajo umbral
+(--allow-argon: alias antiguo). Claude/GPT nunca.
 Códigos de salida: 0 ok · 1 error · 2 uso · 3 agy · 4 timeout · 5 cancelado · 6 sesión ocupada · 7 salida inválida · 8 integridad · 9 cuota`;
 
 const OPTIONS = {
   repo: { type: 'string' }, task: { type: 'string' }, 'task-file': { type: 'string' }, session: { type: 'string' },
-  mode: { type: 'string' }, model: { type: 'string' }, tier: { type: 'string' }, 'allow-argon': { type: 'boolean' }, timeout: { type: 'string' }, verify: { type: 'string' }, cmd: { type: 'string' }, isolation: { type: 'string' },
+  mode: { type: 'string' }, model: { type: 'string' }, tier: { type: 'string' }, 'allow-argon': { type: 'boolean' }, 'allow-fallback': { type: 'boolean' }, force: { type: 'boolean' }, timeout: { type: 'string' }, verify: { type: 'string' }, cmd: { type: 'string' }, isolation: { type: 'string' },
   'verify-timeout': { type: 'string' }, kind: { type: 'string' }, exclude: { type: 'string', multiple: true },
   link: { type: 'string', multiple: true }, conversation: { type: 'string' }, refresh: { type: 'boolean' }, 'allow-stale': { type: 'boolean' },
   'force-turn': { type: 'boolean' }, section: { type: 'string' }, result: { type: 'string' }, note: { type: 'string' },
@@ -195,9 +199,47 @@ function dropSession(cfg, name, { deleteConv = false, keepAdopted = false } = {}
   return `Sesión ${s.name} eliminada${copyWs ? ' junto con su copia' : ' (el repo no se toca)'}; ${convMsg}.`;
 }
 
+// Modelo para consultas sin coste (/usage, /config, /permissions): el tier ligero si existe; si no, cualquiera.
+const probeModel = (cfg) => (cfg.models.tiers.light ?? Object.values(cfg.models.tiers)[0])?.model;
+
+function runAgySync(cfg, args, timeout = 90000) {
+  fs.mkdirSync(cfg.stateDir, { recursive: true });
+  return spawnSync(cfg.agyCmd[0], [...cfg.agyCmd.slice(1), ...args], { encoding: 'utf8', env: sanitizedEnv().env, timeout, windowsHide: true, cwd: cfg.stateDir });
+}
+
+/** init: genera la política de modelos del usuario a partir de su plan real (agy models + /usage). */
+function init(cfg, { dryRun = false, force = false } = {}) {
+  const m = runAgySync(cfg, ['models']);
+  if (m.error) throw new BridgeError('agy_missing', `No se pudo ejecutar agy (${m.error.message}). ¿Está instalado y en el PATH?`, EXIT.agy);
+  const models = parseModelList(m.stdout);
+  if (!models.length) throw new BridgeError('agy_models', `"agy models" no devolvió modelos (exit ${m.status}). ¿Has iniciado sesión en agy?\n${(m.stderr || '').slice(0, 300)}`, EXIT.agy);
+  const ids = models.map((x) => x.id);
+  const probe = ids.includes(probeModel(cfg)) ? probeModel(cfg) : ids.find((i) => i.startsWith('gemini-') && !/orchestrator/i.test(i));
+  const u = queryUsage({ agyCmd: cfg.agyCmd, env: sanitizedEnv().env, cwd: cfg.stateDir, model: probe });
+  if (!u.ok) throw new BridgeError('quota_unknown', `No se pudo consultar /usage (${u.error}); sin grupos de cuota no se puede generar la política.`, EXIT.quota);
+  const base = JSON.parse(fs.readFileSync(path.join(ROOT, 'config', 'models.json'), 'utf8'));
+  const { policy, notes, ok } = buildPolicy(base, models, Object.keys(u.groups));
+  const L = [`modelos detectados: ${models.length} (${new Set(models.map((x) => x.familyLabel)).size} familias)`, 'grupos de cuota:'];
+  for (const [key, g] of Object.entries(policy.groups)) L.push(`  ${key}: ${g.usageGroup}${g.allowed ? '' : ' (deshabilitado)'} · ${g.families.map((f) => f.label).join(', ')}`);
+  L.push('tiers:');
+  for (const [name, t] of Object.entries(policy.tiers)) L.push(`  ${name}: ${t.model}${t.borrowedFrom ? ` (prestado de ${t.borrowedFrom})` : ''}`);
+  for (const n of notes) L.push(`  ⚠ ${n}`);
+  if (!ok) throw new BridgeError('init_incomplete', `${L.join('\n')}\nTu plan no tiene modelos Gemini utilizables para los tiers básicos; no se escribe nada.`, EXIT.failed);
+  const file = path.join(cfg.configDir, 'models.json');
+  const existing = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
+  if (existing && existing.$generatedBy !== 'agy-delegate init' && !force && !dryRun) {
+    throw new BridgeError('config_exists', `${L.join('\n')}\n${file} ya existe y no lo generó init (¿editado a mano?). Usa --force para reemplazar groups/tiers/fallback (el resto de claves se conserva).`, EXIT.conflict);
+  }
+  const out = { ...(existing ?? {}), $generatedBy: 'agy-delegate init', generatedAt: new Date().toISOString(), $replace: ['groups', 'tiers', 'fallback'], ...policy };
+  if (dryRun) return `${L.join('\n')}\n(--dry-run: no se escribió ${file})`;
+  fs.mkdirSync(cfg.configDir, { recursive: true });
+  fs.writeFileSync(file, `${JSON.stringify(out, null, 2)}\n`);
+  return `${L.join('\n')}\nescrito: ${file}\nVuelve a ejecutar init si cambia tu plan o salen modelos nuevos; doctor avisa si un tier deja de estar disponible.`;
+}
+
 function quota(cfg) {
   fs.mkdirSync(cfg.stateDir, { recursive: true });
-  const u = storeUsage(cfg, queryUsage({ agyCmd: cfg.agyCmd, env: sanitizedEnv().env, cwd: cfg.stateDir, model: cfg.models.tiers.light.model }));
+  const u = storeUsage(cfg, queryUsage({ agyCmd: cfg.agyCmd, env: sanitizedEnv().env, cwd: cfg.stateDir, model: probeModel(cfg) }));
   if (!u.ok) return `cuota: no consultable (${u.error})`;
   const lines = [`cuota (agy /usage, ${u.ms} ms, 0 tokens):`];
   for (const [key, g] of Object.entries(cfg.models.groups)) {
@@ -306,8 +348,9 @@ function doctor(cfg) {
   const m = run(['models']);
   const ids = (m.stdout || '').split(/\r?\n/).map((l) => l.split('\t')[0]).filter(Boolean);
   out.push(`modelos gemini disponibles: ${ids.filter((i) => i.startsWith('gemini-')).length}`);
-  for (const [tier, t] of Object.entries(cfg.models.tiers)) out.push(`  tier ${tier}: ${t.model} ${ids.includes(t.model) ? '✓' : '✗ no disponible'}`);
-  const safeModel = cfg.models.tiers.light.model;
+  for (const [tier, t] of Object.entries(cfg.models.tiers)) out.push(`  tier ${tier}: ${t.model} ${ids.includes(t.model) ? '✓' : `✗ no disponible en tu plan (ejecuta: ${cfg.cliCmd} init)`}`);
+  if (!cfg.userConfigFiles.some((f) => path.basename(f) === 'models.json')) out.push(`  ⚠ política de modelos por defecto del paquete; adáptala a tu plan con: ${cfg.cliCmd} init`);
+  const safeModel = probeModel(cfg);
   const ws = path.join(cfg.workspacesDir, '_doctor');
   for (const mode of ['read', 'write']) {
     // "/config" y "/permissions" en modo print responden sin iniciar un turno ni gastar cuota (agy 1.5.14).
@@ -351,7 +394,7 @@ async function main(argv) {
       const { exitCode, compact, run } = await delegate(cfg, {
         action: cmd, session: values.session, repo: values.repo, task: readTask(values), mode: values.mode, model: values.model,
         timeoutSec: num(values.timeout, 'timeout'), verify: values.verify,
-        kind: values.kind, tier: values.tier, allowArgon: values['allow-argon'], refresh: values.refresh, allowStale: values['allow-stale'], forceTurn: values['force-turn'],
+        kind: values.kind, tier: values.tier, allowFallback: values['allow-fallback'] || values['allow-argon'], refresh: values.refresh, allowStale: values['allow-stale'], forceTurn: values['force-turn'],
         excludes: values.exclude, links: values.link, conversation: values.conversation, isolation: values.isolation, onCancelHook: (fn) => { cancel = fn; },
       });
       console.log(values.json ? JSON.stringify({ exitCode, runId: run.runId, status: run.status, verdict: run.verification?.verdict ?? null }) : compact);
@@ -428,6 +471,7 @@ async function main(argv) {
       return EXIT.ok;
     }
     case 'doctor': console.log(doctor(cfg)); return EXIT.ok;
+    case 'init': console.log(init(cfg, { dryRun: Boolean(values['dry-run']), force: Boolean(values.force) })); return EXIT.ok;
     default: throw new BridgeError('usage', `Comando desconocido: ${cmd}\n\n${HELP}`, EXIT.usage);
   }
 }

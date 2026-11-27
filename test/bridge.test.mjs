@@ -31,7 +31,7 @@ const git = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' });
 
 function envFor(sb, extra = {}) {
   return {
-    ...process.env, AGY_DELEGATE_STATE: sb.state, AGY_DELEGATE_AGY_HOME: sb.agyHome,
+    ...process.env, AGY_DELEGATE_STATE: sb.state, AGY_DELEGATE_CONFIG: path.join(sb.root, 'config'), AGY_DELEGATE_AGY_HOME: sb.agyHome,
     AGY_DELEGATE_AGY_CMD: JSON.stringify([process.execPath, FAKE]), FAKE_AGY_ARGS_OUT: sb.argsOut,
     AGY_DELEGATE_USAGE_CACHE_SEC: '0', ...extra, // cada prueba controla /usage; la caché se prueba aparte
   };
@@ -498,7 +498,7 @@ describe('selección de modelo y cuota', () => {
     const usageLog = path.join(sb.root, 'usage.log');
     const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'q', '--task', 'x'], { FAKE_AGY_USAGE: JSON.stringify({ gemini5h: 0.02 }), FAKE_AGY_USAGE_LOG: usageLog });
     assert.equal(r.code, 9, r.out + r.err);
-    assert.match(r.err, /quota_low.*Gemini Models.*5h al 2%.*--allow-argon.*No se cambia de grupo/s);
+    assert.match(r.err, /quota_low.*Gemini Models.*5h al 2%.*--allow-fallback.*No se cambia de grupo/s);
     assert.ok(!fs.existsSync(sb.argsOut), 'no hubo turno');
     assert.ok(!fs.existsSync(path.join(sb.state, 'sessions', 'q.json')), 'no queda sesión a medias');
     // el mismo nombre se puede reutilizar cuando hay cuota
@@ -796,6 +796,32 @@ describe('V1: sandbox, rendimiento y skill', () => {
     assert.equal(cli(sb, ['skill', 'install'], env).code, 6);
     assert.equal(cli(sb, ['skill', 'uninstall'], env).code, 6);
     assert.equal(fs.readFileSync(path.join(dir, 'agy-delegate', 'SKILL.md'), 'utf8'), 'mía');
+  });
+
+  test('init: genera la política del plan, respeta archivos ajenos y $replace sustituye groups/tiers', () => {
+    const sb = sandbox();
+    const cfgDir = path.join(sb.root, 'config');
+    const file = path.join(cfgDir, 'models.json');
+    const flashOnly = { FAKE_AGY_MODELS: 'gemini-3.8-flash-high,gemini-3.8-flash-low' };
+    const dry = cli(sb, ['init', '--dry-run'], flashOnly);
+    assert.equal(dry.code, 0, dry.err);
+    assert.match(dry.out, /standard: gemini-3\.8-flash-high/);
+    assert.ok(!fs.existsSync(file), '--dry-run no escribe');
+    assert.equal(cli(sb, ['init'], flashOnly).code, 0);
+    const written = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(written.$generatedBy, 'agy-delegate init');
+    assert.equal(written.tiers.argon, undefined, 'plan sin Argon: sin tier argon');
+    // El plan sin Argon no hereda el grupo ni el tier Argon del paquete.
+    const q = cli(sb, ['start', '--repo', sb.repo, '--session', 'x', '--task', 't', '--tier', 'argon']);
+    assert.equal(q.code, 2, q.err);
+    assert.match(q.err, /Tier desconocido: argon/);
+    fs.writeFileSync(file, JSON.stringify({ quota: { check: true } }));
+    assert.equal(cli(sb, ['init']).code, 6, 'no pisa un archivo que no generó init');
+    const forced = cli(sb, ['init', '--force']);
+    assert.equal(forced.code, 0, forced.err);
+    const merged = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.deepEqual(merged.quota, { check: true }, 'conserva las demás claves');
+    assert.equal(merged.tiers.argon.model, 'gemini-4-argon-medium');
   });
 
   test('skill: instalación por copia (paquete npm) con marcador de versión', () => {

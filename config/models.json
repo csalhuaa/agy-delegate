@@ -7,6 +7,7 @@
       "families": [
         { "prefix": "gemini-4-neon-", "label": "Gemini 4 Neon" },
         { "prefix": "gemini-4-hydrogen-", "label": "Gemini 4 Hydrogen" },
+        { "prefix": "gemini-4-carbon-", "label": "Gemini 4 Carbon" },
         { "prefix": "gemini-3.8-flash-", "label": "Gemini 3.8 Flash" }
       ]
     },
@@ -28,21 +29,27 @@
   },
   "_hydrogen": "gemini-4-hydrogen-* sigue permitido con --model (p. ej. tareas voluminosas donde la mitad de coste por token importe más que la calidad); no es tier por defecto.",
   "_excluded": "Orchestrator (gemini-pro-orchestrator-*) se excluye: reparte el trabajo entre subagentes y modelos, con coste y modelo efectivo menos predecibles y verificables.",
+  "_candidates": "`agy-delegate init` resuelve cada tier al primer candidato disponible en tu plan ('*' = versión, gana la más alta) y escribe el resultado en tu configuración de usuario. 'model' es el valor por defecto sin init. fallbackOnly: tier de cuota propia que solo se usa explícitamente o como alternativa autorizada.",
   "tiers": {
     "light": {
       "model": "gemini-3.8-flash-high",
+      "candidates": ["gemini-*-flash-high", "gemini-*-flash-medium"],
       "why": "tarea mecánica y de mucho volumen (inventarios, logs, localizar usos): el modelo más barato por token del grupo principal"
     },
     "standard": {
       "model": "gemini-4-neon-medium",
+      "candidates": ["gemini-*-neon-medium", "gemini-*-pro-medium", "gemini-*-flash-high"],
       "why": "investigación, depuración y pruebas: Neon es el más capaz del grupo principal (model card: Terminal-bench 4.1 65,2 %, FrontierCode 46,2 %, frente a ~54-57 % y 36 % de Hydrogen); cuesta ~2x Hydrogen por token, asumible con la cuota medida, y evitar retrabajo de Claude vale más"
     },
     "deep": {
       "model": "gemini-4-neon-high",
+      "candidates": ["gemini-*-neon-high", "gemini-*-pro-high", "gemini-*-neon-medium"],
       "why": "implementación o razonamiento difícil: Neon con más esfuerzo de razonamiento"
     },
     "argon": {
       "model": "gemini-4-argon-medium",
+      "candidates": ["gemini-*-argon-medium"],
+      "fallbackOnly": true,
       "why": "cuota semanal independiente; útil cuando el grupo principal está agotado o para sesiones largas de terminal (evidencia pública mixta)"
     }
   },

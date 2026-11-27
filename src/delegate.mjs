@@ -157,7 +157,7 @@ function runVerify(command, ws, timeoutSec, env, runDir) {
   };
 }
 
-/** opts: { action:'start'|'continue', session, repo, task, mode, model, tier, allowArgon, timeoutSec, verify, verifyTimeoutSec, kind, refresh, allowStale, excludes, links, forceTurn, onCancelHook } */
+/** opts: { action:'start'|'continue', session, repo, task, mode, model, tier, allowFallback, timeoutSec, verify, verifyTimeoutSec, kind, refresh, allowStale, excludes, links, forceTurn, onCancelHook } */
 export async function delegate(cfg, opts) {
   const runId = newRunId();
   const name = checkName(opts.session || `s-${runId.slice(1)}`);
@@ -194,7 +194,7 @@ export async function delegate(cfg, opts) {
     // Se llama antes de crear el snapshot o lanzar agy: un bloqueo por cuota no deja sesiones a medias.
     const checkQuota = () => {
       // Cuota: "/usage" no gasta tokens. Bajo umbral se bloquea; solo se cambia de grupo si el usuario
-      // lo autorizó (--allow-argon) y la política declara esa alternativa. Nunca en silencio.
+      // lo autorizó (--allow-fallback) y la política declara esa alternativa. Nunca en silencio.
       if (cfg.models.quota.check) {
         quotaBefore = usageCached(cfg, () => queryUsage({ agyCmd: cfg.agyCmd, env, cwd: runDir, model: sel.model, settingsPath: usageSettings }));
         // Falla cerrado: sin /usage no se sabe si se rebasa el umbral (ni si /usage dejó de ser gratuito).
@@ -206,13 +206,13 @@ export async function delegate(cfg, opts) {
           warnings.push(...quotaState.warnings);
           if (!quotaState.ok) {
             const alt = cfg.models.fallback[sel.group];
-            const altSel = alt && opts.allowArgon ? selectModel(cfg.models, { tier: alt }) : null;
+            const altSel = alt && opts.allowFallback ? selectModel(cfg.models, { tier: alt }) : null;
             const altState = altSel ? quotaCheck(cfg.models, altSel.group, quotaBefore) : null;
             if (!altState?.ok) {
-              const hint = alt && !opts.allowArgon ? ` Alternativa posible: --allow-argon (${cfg.models.tiers[alt]?.model}, cuota semanal propia).` : '';
+              const hint = alt && !opts.allowFallback ? ` Alternativa posible: --allow-fallback (${cfg.models.tiers[alt]?.model}, cuota semanal propia).` : '';
               throw new BridgeError('quota_low', `Cuota insuficiente en ${cfg.models.groups[sel.group].usageGroup}: ${quotaState.blocked.join('; ')}.${altState ? ` La alternativa tampoco tiene cuota: ${altState.blocked.join('; ')}.` : hint} No se cambia de grupo automáticamente.`, EXIT.quota);
             }
-            warnings.push(`cambio de grupo AUTORIZADO (--allow-argon): ${sel.model} bloqueado (${quotaState.blocked.join('; ')}) → ${altSel.model}`);
+            warnings.push(`cambio de grupo AUTORIZADO (--allow-fallback): ${sel.model} bloqueado (${quotaState.blocked.join('; ')}) → ${altSel.model}`);
             sel = { ...altSel, reason: `fallback autorizado → ${altSel.reason}` };
             quotaState = altState;
             warnings.push(...altState.warnings);

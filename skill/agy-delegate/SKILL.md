@@ -66,7 +66,7 @@ EOF
   - `explore`, `bug-hunt`, `debug`, `review`, `tests` → Neon Medium;
   - `impl`, `architecture` → Neon High;
   - `logs`, `inventory`, `docs` → Flash.
-- `--tier deep` si la dificultad lo pide. Argon solo con `--tier argon` justificado o `--allow-argon` si el
+- `--tier deep` si la dificultad lo pide. Argon solo con `--tier argon` justificado o `--allow-fallback` si el
   usuario lo autorizó. Nunca Claude/GPT.
 - `--mode read` (por defecto) para investigar; `--mode write` para implementar, refactorizar o escribir pruebas.
 - Tareas largas: `run_in_background` y `--timeout 1200`. No edites ese repo hasta que termine.

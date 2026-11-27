@@ -166,7 +166,7 @@ por grupo. Grupos de tu cuenta Pro:
 | Grupo | Modelos | Ventanas | Política |
 |---|---|---|---|
 | Gemini Models | Neon, Hydrogen, Orchestrator (Neon), 3.8 Flash | semanal + 5 h | por defecto |
-| Gemini 4 Argon | Argon | semanal | solo `--tier argon`/`--model`, o `--allow-argon` si el principal está bajo umbral; aviso si se gasta más rápido que el ritmo semanal |
+| Gemini 4 Argon | Argon | semanal | solo `--tier argon`/`--model`, o `--allow-fallback` si el principal está bajo umbral; aviso si se gasta más rápido que el ritmo semanal |
 | Claude and GPT models | Opus, Sonnet, GPT-OSS | semanal + 5 h | prohibido |
 
 Selección (`config/models.json`, editable): `--model` > `--tier` > tabla `kinds` > modo.
