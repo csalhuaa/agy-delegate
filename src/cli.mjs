@@ -37,13 +37,13 @@ Agent commands (plain output for Claude Code, Codex or any agent with a shell):
   outcome   RUN_ID --result accepted|rework|rejected [--note TEXT] [--close]
 
 Setup and status (for humans; --json for machines):
-  setup     [--agent A] [--no-instructions]  everything in one step: init + skill install + doctor
+  setup     [--agent A] [--no-instructions] [--project [--repo DIR]]  init + skill install + doctor in one step
   init      [--dry-run] [--force]      detect your plan's models and quota groups (no quota used)
   doctor                               check agy, models, permissions, quota and installation
   quota                                remaining quota per group
   stats                                acceptance, rework, time and quota per task kind and model
   sessions  [--repo DIR]               open sessions
-  skill     install|uninstall|status [--agent claude|codex|all] [--instructions]
+  skill     install|uninstall|status [--agent claude|codex|all] [--instructions] [--project [--repo DIR]]
   prune     [--keep N] [--idle-days N] [--dry-run] · cancel --session NAME · drop --session NAME [--delete-conv]
 
 Kinds: explore, bug-hunt, debug, review, tests (standard) · impl, architecture (deep) · logs, inventory,
@@ -68,13 +68,13 @@ Comandos para el agente (salida plana para Claude Code, Codex o cualquier agente
   outcome   RUN_ID --result accepted|rework|rejected [--note TEXTO] [--close]
 
 Configuración y estado (para personas; --json para máquinas):
-  setup     [--agent A] [--no-instructions]  todo en un paso: init + skill install + doctor
+  setup     [--agent A] [--no-instructions] [--project [--repo DIR]]  init + skill install + doctor en un paso
   init      [--dry-run] [--force]      detecta los modelos y grupos de cuota de tu plan (sin gastar cuota)
   doctor                               comprueba agy, modelos, permisos, cuota e instalación
   quota                                cuota restante por grupo
   stats                                aceptación, retrabajo, tiempo y cuota por tipo de tarea y modelo
   sessions  [--repo DIR]               sesiones abiertas
-  skill     install|uninstall|status [--agent claude|codex|all] [--instructions]
+  skill     install|uninstall|status [--agent claude|codex|all] [--instructions] [--project [--repo DIR]]
   prune     [--keep N] [--idle-days N] [--dry-run] · cancel --session NOMBRE · drop --session NOMBRE [--delete-conv]
 
 Tipos: explore, bug-hunt, debug, review, tests (standard) · impl, architecture (deep) · logs, inventory,
@@ -93,7 +93,7 @@ const OPTIONS = {
   refresh: { type: 'boolean' }, 'allow-stale': { type: 'boolean' }, 'force-turn': { type: 'boolean' },
   section: { type: 'string' }, result: { type: 'string' }, note: { type: 'string' }, keep: { type: 'string' }, 'idle-days': { type: 'string' },
   'dry-run': { type: 'boolean' }, 'delete-conv': { type: 'boolean' }, close: { type: 'boolean' }, force: { type: 'boolean' },
-  agent: { type: 'string' }, instructions: { type: 'boolean' }, 'no-instructions': { type: 'boolean' },
+  agent: { type: 'string' }, instructions: { type: 'boolean' }, 'no-instructions': { type: 'boolean' }, project: { type: 'boolean' },
   json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
 };
 
@@ -485,23 +485,40 @@ const SKILL_MARKER = '.agy-delegate-installed';
 const SKILL_SRC = path.join(ROOT, 'skills', 'agy-delegate');
 const INSTRUCTIONS_SRC = path.join(ROOT, 'instructions', 'agy-delegate.md');
 
-/** Where each agent keeps personal skills and global instructions (overridable for tests). */
-function agentTargets(env = process.env) {
+/**
+ * Where each agent keeps skills and instructions. Personal scope (default; overridable for tests) or, with
+ * `project`, inside that repository so the setup can be committed and shared with the team.
+ * @param {any} [env] @param {string | null} [project]
+ */
+function agentTargets(env = process.env, project = null) {
+  if (project) {
+    return {
+      // Project files are shared: a self-contained block, never an import of a path on this machine.
+      claude: { label: 'Claude Code', home: project, skillsDir: path.join(project, '.claude', 'skills'), instructionsFile: path.join(project, 'CLAUDE.md'), instructionsMode: 'block', legacySkillsDirs: [] },
+      codex: { label: 'Codex', home: project, skillsDir: path.join(project, '.agents', 'skills'), instructionsFile: path.join(project, 'AGENTS.md'), instructionsMode: 'block', legacySkillsDirs: [] },
+    };
+  }
   const codexHome = env.CODEX_HOME || path.join(os.homedir(), '.codex');
   return {
     claude: {
       label: 'Claude Code',
+      home: env.AGY_DELEGATE_SKILLS_DIR ? path.dirname(env.AGY_DELEGATE_SKILLS_DIR) : path.join(os.homedir(), '.claude'),
       skillsDir: env.AGY_DELEGATE_SKILLS_DIR || path.join(os.homedir(), '.claude', 'skills'),
       instructionsFile: env.AGY_DELEGATE_CLAUDE_MD || path.join(os.homedir(), '.claude', 'CLAUDE.md'),
       // Claude Code imports files with "@path": one line, the instructions stay in sync with the package.
       instructionsMode: 'import',
+      legacySkillsDirs: [],
     },
     codex: {
       label: 'Codex',
-      skillsDir: env.AGY_DELEGATE_CODEX_SKILLS_DIR || path.join(codexHome, 'skills'),
+      home: codexHome,
+      // Codex's current personal skills folder is ~/.agents/skills (next to CODEX_HOME's parent, as Codex's own
+      // migration resolves it); $CODEX_HOME/skills still loads but is deprecated, so copies there are moved.
+      skillsDir: env.AGY_DELEGATE_CODEX_SKILLS_DIR || path.join(path.dirname(codexHome), '.agents', 'skills'),
       instructionsFile: env.AGY_DELEGATE_CODEX_AGENTS_MD || path.join(codexHome, 'AGENTS.md'),
       // AGENTS.md has no imports: a delimited block that install refreshes and uninstall removes.
       instructionsMode: 'block',
+      legacySkillsDirs: env.AGY_DELEGATE_CODEX_SKILLS_DIR ? [] : [path.join(codexHome, 'skills')],
     },
   };
 }
@@ -567,13 +584,28 @@ function skillState(t) {
   return { dst, exists: Boolean(st), isLink, legacy: Boolean(target && samePath(target, LEGACY_SKILL_SRC)), isCopy, ours: isLink || isCopy, version: isCopy ? fs.readFileSync(marker, 'utf8').trim() : null };
 }
 
-function skill(cfg, action, { agent = 'claude', instructions = false } = {}) {
-  const all = agentTargets();
+/** Removes our own copy or link of the skill from a folder an older version used (never someone else's). */
+function removeLegacyCopies(t) {
+  const out = [];
+  for (const dir of t.legacySkillsDirs ?? []) {
+    const old = skillState({ skillsDir: dir });
+    if (!old.ours) continue;
+    fs.rmSync(old.dst, { recursive: !old.isLink, force: true });
+    out.push(old.dst);
+  }
+  return out;
+}
+
+/** @param {any} cfg @param {string} action @param {{ agent?: string, instructions?: boolean, project?: string | null }} [o] */
+function skill(cfg, action, { agent = 'claude', instructions = false, project = null } = {}) {
+  if (project && !fs.statSync(project, { throwIfNoEntry: false })?.isDirectory()) throw new BridgeError('usage', `--project: ${project} is not a directory`, EXIT.usage);
+  const all = agentTargets(process.env, project);
   const names = agent === 'all' ? Object.keys(all) : [agent];
   for (const n of names) if (!all[n]) throw new BridgeError('usage', `--agent must be claude, codex or all (got "${agent}")`, EXIT.usage);
   if (!['install', 'uninstall', 'status'].includes(action)) throw new BridgeError('usage', 'skill install|uninstall|status [--agent claude|codex|all] [--instructions]', EXIT.usage);
   // Development checkout: link (edits are live). npm install: copy with a version marker.
-  const devMode = process.env.AGY_DELEGATE_SKILL_MODE ? process.env.AGY_DELEGATE_SKILL_MODE === 'link' : isDevCheckout(ROOT);
+  // A project install is always a copy: it is committed and used on other machines.
+  const devMode = project ? false : process.env.AGY_DELEGATE_SKILL_MODE ? process.env.AGY_DELEGATE_SKILL_MODE === 'link' : isDevCheckout(ROOT);
   const L = [];
   for (const n of names) {
     const t = all[n];
@@ -609,6 +641,7 @@ function skill(cfg, action, { agent = 'claude', instructions = false } = {}) {
         }
       }
       L.push(`${S.ok()} ${t.label}: ${already ? tr('already installed', 'ya instalada') : tr('installed', 'instalada')}: ${s.dst}${devMode ? ` → ${SKILL_SRC}` : ` (${tr('copy', 'copia')} v${PKG.version})`}`);
+      for (const old of removeLegacyCopies(t)) L.push(`  ${tr(`moved from the deprecated location ${old}`, `movida desde la ubicación obsoleta ${old}`)}`);
       // An import from an older layout points to a file that no longer exists: always migrate it.
       if (instructions || instructionsState(t).legacy) {
         const r = addInstructions(t);
@@ -617,12 +650,14 @@ function skill(cfg, action, { agent = 'claude', instructions = false } = {}) {
     } else {
       if (s.isLink) fs.rmSync(s.dst, { force: true });
       else if (s.isCopy) fs.rmSync(s.dst, { recursive: true, force: true });
+      removeLegacyCopies(t);
       const removed = removeInstructions(t);
       L.push(`${S.ok()} ${t.label}: ${s.ours ? tr(`removed ${s.dst}`, `eliminada ${s.dst}`) : tr('was not installed', 'no estaba instalada')}${removed ? tr(`; instructions removed from ${t.instructionsFile}`, `; instrucción quitada de ${t.instructionsFile}`) : ''}`);
     }
   }
   if (action === 'install') {
     L.push(S.dim(tr('Start a new agent session to load the skill.', 'Abre una sesión nueva del agente para que cargue la skill.')));
+    if (project) L.push(S.dim(tr(`Commit the new files so the team gets them; each person still needs the CLI installed (npm i -g agy-delegate) and agy signed in.`, `Sube los archivos nuevos al repo para que el equipo los tenga; cada persona necesita igualmente el CLI instalado (npm i -g agy-delegate) y agy con sesión iniciada.`)));
     if (!instructions) L.push(S.dim(tr('Optional: --instructions also adds a short "delegate by default" rule to the agent\'s global instructions.', 'Opcional: --instructions añade además una regla breve de «delegar por defecto» a las instrucciones globales del agente.')));
   }
   return L.join('\n');
@@ -633,21 +668,24 @@ function skill(cfg, action, { agent = 'claude', instructions = false } = {}) {
 /**
  * One-step setup: model policy for the user's plan, the skill (plus the "delegate by default" rule) for every
  * agent found on this machine, then the doctor report. Each step is idempotent, so setup can be re-run.
- * @param {any} cfg @param {{ agent?: string, instructions?: boolean }} [o]
+ * With `project`, the skill and rule go into that repository instead of the user's folders.
+ * @param {any} cfg @param {{ agent?: string, instructions?: boolean, project?: string | null }} [o]
  */
-function setup(cfg, { agent, instructions = true } = {}) {
+function setup(cfg, { agent, instructions = true, project = null } = {}) {
   const L = [S.bold(tr('1/3 Models for your plan', '1/3 Modelos de tu plan'))];
   try { L.push(init(cfg)); } catch (e) {
     if (!(e instanceof BridgeError) || e.code !== 'config_exists') throw e;
     L.push(S.warn(tr(`${path.join(cfg.configDir, 'models.json')} was edited by hand: kept as is (agy-delegate init --force replaces it).`,
       `${path.join(cfg.configDir, 'models.json')} se editó a mano: se mantiene (agy-delegate init --force lo reemplaza).`)));
   }
-  const all = agentTargets();
-  // Agents present on this machine (their home folder exists); Claude Code when none is found.
-  const found = Object.keys(all).filter((n) => fs.existsSync(path.dirname(all[n].skillsDir)));
+  const all = agentTargets(process.env, project);
+  // Agents present on this machine (their personal folder exists); Claude Code when none is found.
+  const personal = agentTargets();
+  const found = Object.keys(personal).filter((n) => fs.existsSync(personal[n].home));
   const names = agent ? (agent === 'all' ? Object.keys(all) : [agent]) : (found.length ? found : ['claude']);
-  L.push('', S.bold(tr(`2/3 Skill for ${names.map((n) => all[n]?.label ?? n).join(', ')}`, `2/3 Skill para ${names.map((n) => all[n]?.label ?? n).join(', ')}`)));
-  for (const n of names) L.push(skill(cfg, 'install', { agent: n, instructions }).split('\n').filter((l) => !l.includes('--instructions')).join('\n'));
+  const where = project ? tr(` in ${project}`, ` en ${project}`) : '';
+  L.push('', S.bold(tr(`2/3 Skill for ${names.map((n) => all[n]?.label ?? n).join(', ')}${where}`, `2/3 Skill para ${names.map((n) => all[n]?.label ?? n).join(', ')}${where}`)));
+  for (const n of names) L.push(skill(cfg, 'install', { agent: n, instructions, project }).split('\n').filter((l) => !l.includes('--instructions')).join('\n'));
   const checks = doctorData(cfg);
   L.push('', S.bold(tr('3/3 Check', '3/3 Comprobación')), renderDoctor(checks));
   return { text: L.join('\n'), failed: checks.some((c) => c.status === 'fail') };
@@ -801,7 +839,7 @@ export async function main(argv) {
       console.log(prune(cfg, { keep: k, dryRun: Boolean(values['dry-run']), idleDays: idle }));
       return EXIT.ok;
     }
-    case 'skill': console.log(skill(cfg, positionals[0], { agent: values.agent ?? 'claude', instructions: Boolean(values.instructions) })); return EXIT.ok;
+    case 'skill': console.log(skill(cfg, positionals[0], { agent: values.agent ?? 'claude', instructions: Boolean(values.instructions), project: values.project ? path.resolve(values.repo ?? '.') : null })); return EXIT.ok;
     case 'cancel': {
       const lock = readLock(cfg, checkName(values.session));
       if (!lock) { console.log('No active run in that session.'); return EXIT.ok; }
@@ -818,7 +856,7 @@ export async function main(argv) {
       return checks.some((c) => c.status === 'fail') ? EXIT.failed : EXIT.ok;
     }
     case 'setup': {
-      const r = setup(cfg, { agent: values.agent, instructions: !values['no-instructions'] });
+      const r = setup(cfg, { agent: values.agent, instructions: !values['no-instructions'], project: values.project ? path.resolve(values.repo ?? '.') : null });
       console.log(r.text);
       return r.failed ? EXIT.failed : EXIT.ok;
     }

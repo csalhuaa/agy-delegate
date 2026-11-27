@@ -1116,7 +1116,7 @@ describe('skill para Codex y migración de la estructura anterior', () => {
     const env = { CODEX_HOME: codex, AGY_DELEGATE_SKILL_MODE: 'copy' };
     const i = cli(sb, ['skill', 'install', '--agent', 'codex', '--instructions'], env);
     assert.equal(i.code, 0, i.err);
-    assert.ok(fs.existsSync(path.join(codex, 'skills', 'agy-delegate', 'SKILL.md')));
+    assert.ok(fs.existsSync(path.join(sb.root, '.agents', 'skills', 'agy-delegate', 'SKILL.md')), 'Codex personal skills: ~/.agents/skills');
     const withBlock = fs.readFileSync(agents, 'utf8');
     assert.ok(withBlock.startsWith(mine));
     assert.match(withBlock, /<!-- agy-delegate:begin -->\r\n# Working with Gemini[\s\S]*<!-- agy-delegate:end -->\r\n$/);
@@ -1125,8 +1125,50 @@ describe('skill para Codex y migración de la estructura anterior', () => {
     assert.match(cli(sb, ['skill', 'status', '--agent', 'codex'], env).out, /Codex: .*installed \(copy[\s\S]*persistent instructions: yes/);
     assert.equal(cli(sb, ['skill', 'uninstall', '--agent', 'codex'], env).code, 0);
     assert.equal(fs.readFileSync(agents, 'utf8'), mine, 'uninstall deja AGENTS.md como estaba');
-    assert.ok(!fs.existsSync(path.join(codex, 'skills', 'agy-delegate')));
+    assert.ok(!fs.existsSync(path.join(sb.root, '.agents', 'skills', 'agy-delegate')));
     assert.equal(cli(sb, ['skill', 'install', '--agent', 'nope'], env).code, 2);
+  });
+
+  test('Codex: a copy in the deprecated $CODEX_HOME/skills is moved to ~/.agents/skills', () => {
+    const sb = sandbox();
+    const codex = path.join(sb.root, 'codex');
+    const old = path.join(codex, 'skills', 'agy-delegate');
+    fs.mkdirSync(old, { recursive: true });
+    fs.writeFileSync(path.join(old, 'SKILL.md'), 'old');
+    fs.writeFileSync(path.join(old, '.agy-delegate-installed'), '0.1.0\n');
+    const foreign = path.join(codex, 'skills', 'other-skill');
+    fs.mkdirSync(foreign, { recursive: true });
+    const r = cli(sb, ['skill', 'install', '--agent', 'codex'], { CODEX_HOME: codex, AGY_DELEGATE_SKILL_MODE: 'copy' });
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /moved from the deprecated location/);
+    assert.ok(!fs.existsSync(old));
+    assert.ok(fs.existsSync(foreign), 'other skills are untouched');
+    assert.ok(fs.existsSync(path.join(sb.root, '.agents', 'skills', 'agy-delegate', 'SKILL.md')));
+  });
+
+  test('--project: skill and rule inside the repository (copies and blocks, never machine paths); uninstall restores', () => {
+    const sb = sandbox();
+    const mine = '# Project rules\n';
+    fs.writeFileSync(path.join(sb.repo, 'CLAUDE.md'), mine);
+    const env = { AGY_DELEGATE_SKILL_MODE: 'link' }; // ignored: a project install is always a copy
+    const r = cli(sb, ['skill', 'install', '--agent', 'all', '--instructions', '--project', '--repo', sb.repo], env);
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /Commit the new files/);
+    for (const rel of [['.claude', 'skills'], ['.agents', 'skills']]) {
+      const dst = path.join(sb.repo, ...rel, 'agy-delegate');
+      assert.ok(fs.statSync(dst).isDirectory() && !fs.lstatSync(dst).isSymbolicLink(), rel.join('/'));
+      assert.ok(fs.existsSync(path.join(dst, 'SKILL.md')));
+    }
+    const claudeMd = fs.readFileSync(path.join(sb.repo, 'CLAUDE.md'), 'utf8');
+    assert.ok(claudeMd.startsWith(mine));
+    assert.match(claudeMd, /<!-- agy-delegate:begin -->[\s\S]*Working with Gemini[\s\S]*<!-- agy-delegate:end -->/);
+    assert.ok(!claudeMd.includes('@'), 'no import of a path on this machine');
+    assert.match(fs.readFileSync(path.join(sb.repo, 'AGENTS.md'), 'utf8'), /<!-- agy-delegate:begin -->/);
+    assert.equal(cli(sb, ['skill', 'uninstall', '--agent', 'all', '--project', '--repo', sb.repo]).code, 0);
+    assert.equal(fs.readFileSync(path.join(sb.repo, 'CLAUDE.md'), 'utf8'), mine);
+    assert.ok(!fs.existsSync(path.join(sb.repo, 'AGENTS.md')), 'AGENTS.md only held our block');
+    assert.ok(!fs.existsSync(path.join(sb.repo, '.claude', 'skills', 'agy-delegate')));
+    assert.equal(cli(sb, ['skill', 'install', '--project', '--repo', path.join(sb.root, 'nope')]).code, 2);
   });
 
   test('setup: policy, skill and rule for the agents found, then doctor; idempotent', () => {

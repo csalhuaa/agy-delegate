@@ -6,6 +6,7 @@ First public-ready version, renamed from `claude-agy-bridge` to `agy-delegate`.
 
 ### Added
 - `setup`: one command that runs `init`, installs the skill and rule for the agents found, and runs `doctor`.
+- `--project` for `setup` and `skill install`: skill and rule inside the repository, to commit and share.
 - Plans without Neon (free plan: Hydrogen + Flash) get Hydrogen for the standard and deep tiers.
 - `init`: detects the models and quota groups of your Antigravity plan (`agy models`, `/usage`) and writes a
   matching model policy to your user config. Tiers use version-agnostic candidate patterns.
@@ -31,6 +32,7 @@ First public-ready version, renamed from `claude-agy-bridge` to `agy-delegate`.
 - Sessions left open are closed automatically after 7 days without activity (on `start` and `prune`;
   `AGY_DELEGATE_SESSION_TTL_DAYS`, `prune --idle-days`); `drop` no longer refuses a session whose lock was left
   by a dead process.
+- Codex skills install to `~/.agents/skills` (Codex's current location); copies in `$CODEX_HOME/skills` are moved.
 - `sessions` shows a lock left by a dead process as `interrupted` instead of `running`; `doctor` labels quota as
   remaining.
 - `skill install` no longer edits the agent's global instructions unless `--instructions` is given; links and
