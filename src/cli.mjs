@@ -253,7 +253,14 @@ function prune(cfg, { keep = 20, dryRun = false } = {}) {
   const removedWs = [];
   let bytes = 0;
   if (fs.existsSync(cfg.runsDir)) {
-    const all = fs.readdirSync(cfg.runsDir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort();
+    // Oldest first. Run ids have one-second resolution plus a random suffix, so order by when the run
+    // finished (run.json) or started (directory), and by id only as a tie-break.
+    const when = (id) => {
+      const p = path.join(cfg.runsDir, id);
+      return (fs.statSync(path.join(p, 'run.json'), { throwIfNoEntry: false }) ?? fs.statSync(p)).mtimeMs;
+    };
+    const all = fs.readdirSync(cfg.runsDir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => ({ id: e.name, t: when(e.name) }))
+      .sort((a, b) => a.t - b.t || a.id.localeCompare(b.id)).map((e) => e.id);
     if (keep > 0) for (const id of all.slice(-keep)) keepRuns.add(id);
     const now = Date.now();
     for (const id of all) {

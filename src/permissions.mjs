@@ -3,8 +3,27 @@
 // Auto lee fuera del workspace sin preguntar.
 // Sintaxis oficial: permissions.{allow,deny,ask} con command(...), read_file(<ruta>), write_file(<ruta>),
 // read_url(<dominio>), mcp(<srv>/<tool>).
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+
+/**
+ * Resolves symbolic links in the longest existing prefix of an absolute path (macOS: /var → /private/var,
+ * /tmp → /private/tmp), so the same location written two ways compares equal. Returns null if nothing resolves.
+ * @param {string} p
+ */
+function realPrefix(p) {
+  let cur = p;
+  const rest = [];
+  for (let i = 0; i < 64; i++) {
+    try { return path.join(fs.realpathSync.native(cur), ...rest.reverse()); } catch { /* does not exist (yet) */ }
+    const parent = path.dirname(cur);
+    if (parent === cur) return null;
+    rest.push(path.basename(cur));
+    cur = parent;
+  }
+  return null;
+}
 
 export function denyRules(cfg, home = os.homedir(), platform = process.platform) {
   const p = platform === 'win32' ? path.win32 : path.posix;
@@ -44,10 +63,16 @@ export function outsideWorkspacePaths(toolCalls, allowedRoots, platform = proces
     const clean = s.replace(/\\/g, '/').replace(/\/+$/, '');
     return platform === 'win32' ? clean.toLowerCase() : clean;
   };
-  const roots = allowedRoots.filter(Boolean).map(norm);
+  // Each root also in its symlink-resolved form; a candidate is resolved only when the plain check fails
+  // and only on the platform we are running on (the resolution touches the real filesystem).
+  const live = platform === process.platform;
+  const roots = [...new Set(allowedRoots.filter(Boolean).flatMap((r) => [r, live ? realPrefix(r) : null]).filter(Boolean).map(norm))];
+  const under = (p) => roots.some((r) => p === r || p.startsWith(`${r}/`));
   const isAllowed = (candidate) => {
-    const p = norm(candidate);
-    return roots.some((r) => p === r || p.startsWith(`${r}/`));
+    if (under(norm(candidate))) return true;
+    if (!live || !path.isAbsolute(candidate)) return false;
+    const real = realPrefix(candidate);
+    return Boolean(real && under(norm(real)));
   };
   const found = new Set();
   for (const c of toolCalls) {

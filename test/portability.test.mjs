@@ -84,3 +84,16 @@ test('samePath: sin distinguir mayúsculas solo en win32', () => {
   assert.ok(!samePath('/home/U/repo', '/home/u/repo', 'linux'));
   assert.ok(samePath('/home/u/repo/', '/home/u/repo', 'linux'));
 });
+
+test('outsideWorkspacePaths: una ruta escrita a través de un enlace simbólico sigue dentro del repo (macOS /var → /private/var)', () => {
+  const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'agylink-')));
+  const repo = path.join(base, 'repo');
+  fs.mkdirSync(repo);
+  const alias = path.join(base, 'alias');
+  fs.symlinkSync(repo, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const via = path.join(alias, '.env');
+  const newFile = path.join(alias, 'sub', 'new.js');
+  const calls = [{ name: 'view_file', params: { AbsolutePath: via } }, { name: 'write_file', params: { Path: newFile } }];
+  assert.deepEqual(outsideWorkspacePaths(calls, [repo]), [], 'mismo sitio, aunque el archivo aún no exista');
+  assert.deepEqual(outsideWorkspacePaths([{ name: 'view_file', params: { AbsolutePath: path.join(base, 'other.txt') } }], [repo]).length, 1);
+});
