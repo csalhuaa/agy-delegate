@@ -22,5 +22,8 @@ It does **not** sandbox Gemini beyond what agy provides. In particular:
 
 Please report vulnerabilities privately through
 [GitHub security advisories](https://github.com/csalhuaa/agy-delegate/security/advisories/new) rather than in a
-public issue. Include the agy version (`agy --version`), your platform and the steps to reproduce. You should get
-an answer within a week.
+public issue. Include the agy version (`agy --version`), your platform and the steps to reproduce.
+
+This is a personal project maintained on a best-effort basis: reports are welcome and will be looked at, but
+there is no guaranteed response time or support. The software is provided "as is", without warranty (see
+[LICENSE](LICENSE)).
