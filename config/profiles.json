@@ -1,7 +1,7 @@
 {
-  "_comment": "Permisos nativos de agy (pasados con --settings, solo para la sesión). Auto mode (Windows 11 24H2+, cuentas personales): edita dentro del workspace, ejecuta comandos en el sandbox de terminal, un revisor evalúa los que salen del sandbox y pide confirmación ante lo destructivo; en headless esa confirmación se deniega y termina el turno (falla cerrado). request-review (no always-proceed) mantiene esas confirmaciones. Modo directo (por defecto): el workspace es el repo real; cada turno queda registrado como diff (árboles git con índice temporal) y puede revertirse si nadie tocó esos archivos después. Modo copia (--isolation copy): copia desechable; los cambios llegan al original solo como parche.",
+  "_comment": "agy's native permissions (passed with --settings, for the session only). Auto mode: edits inside the workspace, runs commands in the terminal sandbox, a reviewer evaluates those that leave the sandbox and asks for confirmation before destructive actions; headless, that confirmation is denied and the turn ends (fails closed). request-review (not always-proceed) keeps those confirmations. Direct isolation (default): the workspace is the real repository; each turn is recorded as a diff (git trees with a temporary index) and can be reverted if nobody touched those files afterwards. Copy isolation (--isolation copy): a disposable copy; changes reach the original only as a patch.",
   "sandbox": {
-    "_comment": "Sandbox de terminal de agy para los comandos de Gemini: limita sus escrituras al workspace (en modo directo, el propio repo), bloquea leer AppData\\\\Roaming y .git-credentials por la shell, deja .git en solo lectura (Gemini no puede commitear ni mover HEAD) y canaliza la red por un proxy. Coste medido: ~5-8 s por comando frente a <1 s sin él; además parece impedir escribir en rutas ignoradas por git (node_modules, dist, cachés), así que builds e instalaciones conviene que las ejecute Claude o 'agy-delegate verify' en nativo. Se mantiene activado sin reglas propias añadidas. ATENCIÓN (comprobado 2026-11-22, agy 1.5.14): enabled=false solo quita --sandbox y pone enableTerminalSandbox=false; la documentación oficial dice que Auto lo activa por sí mismo, así que enabled=false NO garantiza ejecutar sin sandbox hasta probarlo con una ejecución real.",
+    "_comment": "agy's terminal sandbox for Gemini's commands: limits its writes to the workspace (in direct isolation, the repository itself), blocks reading credential stores through the shell, keeps .git read-only (Gemini cannot commit or move HEAD) and routes the network through a proxy. Measured cost: ~5-8 s per command versus <1 s without it; it also seems to block writes to git-ignored paths (node_modules, dist, caches), so builds and installs are better run by the calling agent or natively by 'agy-delegate verify'. NOTE (checked with agy 1.5.14): enabled=false only drops --sandbox and sets enableTerminalSandbox=false; the official docs say Auto may enable it on its own, so enabled=false does NOT guarantee running without the sandbox.",
     "enabled": true
   },
   "read": {
@@ -23,7 +23,7 @@
     "flags": ["--disable-slash-commands"]
   },
   "denyHomePaths": {
-    "_comment": "Auto lee fuera del workspace sin preguntar (changelog de agy); las reglas deny siguen aplicándose. Solo LECTURA de credenciales: escribir fuera del workspace ya pide confirmación en Auto (→ denegado en headless). No se deniegan carpetas enteras como AppData o .gemini: ahí están el directorio temporal y el scratch/brain que Auto necesita.",
+    "_comment": "Auto reads outside the workspace without asking (agy changelog); deny rules still apply. These only block READING credentials: writing outside the workspace already asks for confirmation in Auto (denied when headless). Whole folders such as AppData or .gemini are not denied: they hold the temp directory and the scratch/brain Auto needs.",
     "paths": {
       "common": [
         ".ssh",
@@ -58,8 +58,15 @@
     }
   },
   "limits": {
-    "_comment": "maxTurnsPerSession es un tope de seguridad; lo que corta ciclos de corrección es maxConsecutiveBad (turnos seguidos fallidos o sin respaldo). Desde warnTurnsFrom se avisa del coste creciente del historial.",
-    "timeoutSec": 540,
+    "_comment": "maxTurnsPerSession is a safety cap; what stops correction loops is maxConsecutiveBad (consecutive failed or unsupported turns). From warnTurnsFrom on, the growing cost of the history is reported.",
+    "timeoutSec": 900,
+    "_timeoutByKind": "Default turn timeout per task kind, from real usage (71 runs): implementation median ~14 min, p90 ~21 min; reviews/explorations ~6 min. --timeout and .agy-delegate.json timeoutSec take precedence.",
+    "timeoutByKind": {
+      "impl": 1500, "architecture": 1500, "tests": 1200, "debug": 1200,
+      "explore": 900, "bug-hunt": 900, "review": 900, "docs": 900,
+      "logs": 600, "inventory": 600
+    },
+    "verifyTimeoutSec": 600,
     "maxTurnsPerSession": 12,
     "warnTurnsFrom": 6,
     "maxConsecutiveBad": 2,

@@ -255,19 +255,19 @@ test('verifyReport distingue observed, exit_mismatch, started_only, failed_in_ag
   ]);
   assert.equal(v.verdict, 'partial');
   assert.equal(v.problems.length, 1);
-  assert.match(v.problems[0], /8 comando\(s\)\/prueba\(s\)/);
+  assert.match(v.problems[0], /8 claimed command\(s\)\/test\(s\)/);
   assert.match(v.problems[0], /3 exit_mismatch/);
   assert.match(v.problems[0], /2 started_only/);
   assert.match(v.problems[0], /2 failed_in_agy/);
   assert.match(v.problems[0], /1 not_observed/);
 
-  // renderCompact expone los nuevos checks en la línea "comandos/pruebas declarados".
+  // renderCompact expone los nuevos checks en la línea "claimed commands/tests".
   const compact = renderCompact({
     runId: 'r1', session: 's', conversationId: 'c', newConversation: true, turn: 1, status: 'completed',
     wallMs: 1000, model: { requested: 'm', verified: true, labels: ['Gemini 4 Neon (Medium)'], group: 'gemini' },
     toolCalls, toolCallCount: toolCalls.length, report: baseReport, verification: v, detailsCmd: 'show r1',
   });
-  const cmdLine = compact.split('\n').find((l) => l.startsWith('comandos/pruebas declarados:'));
+  const cmdLine = compact.split('\n').find((l) => l.startsWith('claimed commands/tests:'));
   assert.ok(cmdLine);
   assert.match(cmdLine, /cmd-mismatch \[exit 0; exit_mismatch \(exit 1\)\]/);
   assert.match(cmdLine, /cmd-active \[exit 0; started_only\]/);
@@ -334,7 +334,7 @@ test('revertTurn: todo o nada; restaura modificados y borrados y quita los cread
     r.w('n.txt', 'nuevo retocado\n');
     const c = revertTurn(r.dir, pre, post);
     assert.equal(c.ok, false);
-    assert.deepEqual(c.conflicts, ['n.txt: cambió después del turno']);
+    assert.deepEqual(c.conflicts, ['n.txt: changed after the turn']);
     assert.equal(fs.readFileSync(path.join(r.dir, 'm.txt'), 'utf8'), 'cambio de Gemini\n');
     r.w('n.txt', 'nuevo\n');
     const ok = revertTurn(r.dir, pre, post);
@@ -423,7 +423,7 @@ test('parseStream suma turnUsage por paso para no inflar tokens en conversacione
     agyReported: { usage: resumed.result.usage, turnUsage: resumed.turnUsage },
     toolCalls: [], toolCallCount: 0, report: null, verification: null, detailsCmd: 'show r1',
   });
-  assert.match(compact, /1500 tokens agy \(turno\)/);
+  assert.match(compact, /1500 agy tokens \(turn\)/);
   assert.doesNotMatch(compact, /5000000/);
 });
 

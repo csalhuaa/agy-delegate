@@ -119,6 +119,7 @@ const STRIP_EXACT = new Set([
 const STRIP_RE = /(_TOKEN|_SECRET|_PASSWORD|_API_KEY|_ACCESS_KEY|^AWS_|^AZURE_)/i;
 
 export function sanitizedEnv(env = process.env) {
+  /** @type {Record<string, string>} */
   const out = {};
   const removed = [];
   for (const [k, v] of Object.entries(env)) {

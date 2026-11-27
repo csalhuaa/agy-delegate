@@ -1,6 +1,6 @@
 {
   "name": "agy-delegate",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Delegate engineering work from Claude Code or Codex to Antigravity CLI (Gemini), with verified reports, per-turn diffs, safe revert and quota guards.",
   "license": "MIT",
   "author": "csalhuaa",
@@ -18,7 +18,9 @@
     "bin",
     "src",
     "config",
-    "skill",
+    "skills",
+    "instructions",
+    ".claude-plugin",
     "LICENSE",
     "README.md"
   ],
@@ -35,6 +37,12 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "typecheck": "tsc -p .",
+    "check": "npm run typecheck && npm test"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "typescript": "^5.9.3"
   }
 }

@@ -8,6 +8,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 
+/** @param {string} cwd @param {string[]} args @param {{ env?: Record<string, string>, encoding?: BufferEncoding | 'buffer' }} [o] @returns {any} */
 function g(cwd, args, { env, encoding = 'utf8' } = {}) {
   return execFileSync('git', ['-c', 'core.quotepath=false', ...args], {
     cwd, encoding, env: env ? { ...process.env, ...env } : process.env, maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
@@ -79,6 +80,7 @@ const blobOf = (root, rel) => {
  * referencias de .git/objects, que `git gc` elimina (por defecto, a las 2 semanas o con --prune=now).
  */
 export function saveRevertData(root, pre, post, outDir) {
+  /** @type {any[]} */
   const entries = treeDiffEntries(root, pre, post);
   const dir = path.join(outDir, 'revert');
   entries.forEach((e, i) => {
@@ -95,14 +97,15 @@ export function saveRevertData(root, pre, post, outDir) {
  * Si alguno cambió después (Claude, el usuario u otro turno), no toca nada y devuelve los conflictos.
  * Usa los datos de saveRevertData (runDir); sin ellos, recurre a los árboles si git aún los conserva.
  */
+/** @param {string} root @param {string} pre @param {string} post @param {{ entries?: any[], runDir?: string }} [o] */
 export function revertTurn(root, pre, post, { entries: savedEntries, runDir } = {}) {
   const entries = savedEntries ?? treeDiffEntries(root, pre, post);
   const conflicts = [];
   for (const e of entries) {
-    if ([e.oldMode, e.newMode].some((m) => m === '120000' || m === '160000')) { conflicts.push(`${e.path}: enlace simbólico o submódulo (revísalo a mano)`); continue; }
+    if ([e.oldMode, e.newMode].some((m) => m === '120000' || m === '160000')) { conflicts.push(`${e.path}: symlink or submodule (review it by hand)`); continue; }
     const now = blobOf(root, e.path);
     const expected = e.status === 'D' ? null : e.newBlob;
-    if (now !== expected) conflicts.push(`${e.path}: cambió después del turno`);
+    if (now !== expected) conflicts.push(`${e.path}: changed after the turn`);
   }
   if (conflicts.length) return { ok: false, conflicts, restored: [] };
   const restored = [];

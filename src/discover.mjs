@@ -115,19 +115,19 @@ export function buildPolicy(basePolicy, models, usageGroupNames) {
     let model = null;
     for (const c of candidates) if ((model = resolvePattern(c, allowedIds))) break;
     if (model) tiers[name] = { model, why: t.why, candidates, ...(t.fallbackOnly ? { fallbackOnly: true } : {}) };
-    else if (t.fallbackOnly) notes.push(`tier ${name}: ningún candidato disponible en tu plan (${candidates.join(', ')}); se omite`);
+    else if (t.fallbackOnly) notes.push(`tier ${name}: no candidate available in your plan (${candidates.join(', ')}); omitted`);
     else missing.push(name);
   }
   for (const name of missing) {
     const donor = ['standard', 'deep', 'light'].find((d) => tiers[d] && !tiers[d].borrowedFrom);
     if (!donor) continue;
     const t = basePolicy.tiers[name];
-    tiers[name] = { model: tiers[donor].model, why: `${t.why} (sin candidatos en tu plan: usa el modelo del tier ${donor})`, candidates: t.candidates ?? [], borrowedFrom: donor };
-    notes.push(`tier ${name}: sin candidatos disponibles; usa ${tiers[donor].model} (tier ${donor})`);
+    tiers[name] = { model: tiers[donor].model, why: `${t.why} (no candidate in your plan: uses the ${donor} tier's model)`, candidates: t.candidates ?? [], borrowedFrom: donor };
+    notes.push(`tier ${name}: no candidate available; uses ${tiers[donor].model} (tier ${donor})`);
   }
   const fallback = {};
   for (const [g, tier] of Object.entries(basePolicy.fallback ?? {})) if (tiers[tier] && groups[g]) fallback[g] = tier;
-  for (const u of unreported) notes.push(`/usage no informa ahora del grupo "${u}": sus modelos solo se usarán cuando la cuota sea consultable (falla cerrado)`);
-  if (unassigned.length) notes.push(`familias sin grupo de cuota reconocible (no se usan): ${unassigned.join(', ')}`);
+  for (const u of unreported) notes.push(`/usage does not report group "${u}" right now: its models are only used while its quota can be read (fails closed)`);
+  if (unassigned.length) notes.push(`families without a recognizable quota group (not used): ${unassigned.join(', ')}`);
   return { policy: { groups, tiers, fallback }, notes, ok: Boolean(tiers.standard && tiers.light && tiers.deep) };
 }
