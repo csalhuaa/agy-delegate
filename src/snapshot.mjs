@@ -8,7 +8,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 
-export const BRIDGE_DIR = '.agy-bridge';
+export const BRIDGE_DIR = '.agy-delegate';
 const BASELINE_TAG = 'agy-baseline';
 const ALWAYS_SKIP_DIRS = new Set(['.git', 'node_modules', '.venv', 'venv', '__pycache__', '.gradle', '.idea', 'dist', 'build', 'target', '.next', '.turbo', '.cache', BRIDGE_DIR]);
 const SECRET_PATTERNS = [
@@ -123,11 +123,11 @@ export function createSnapshot(src, dest, { limits, excludes = [], links = [] })
   // una unión (junction) es escribible, así que expone ESE directorio del original.
   for (const l of links) {
     const target = path.join(src, l);
-    if (fs.existsSync(target)) fs.symlinkSync(target, path.join(dest, l), 'junction');
+    if (fs.existsSync(target)) fs.symlinkSync(target, path.join(dest, l), process.platform === 'win32' ? 'junction' : 'dir');
   }
   fs.mkdirSync(path.join(dest, BRIDGE_DIR), { recursive: true });
   git(dest, ['add', '-A']);
-  git(dest, ['-c', 'user.name=agy-bridge', '-c', 'user.email=agy-bridge@localhost', 'commit', '-q', '--no-verify', '--allow-empty', '-m', 'baseline']);
+  git(dest, ['-c', 'user.name=agy-delegate', '-c', 'user.email=agy-delegate@localhost', 'commit', '-q', '--no-verify', '--allow-empty', '-m', 'baseline']);
   git(dest, ['tag', '-f', BASELINE_TAG]);
   return { copied, bytes, skipped };
 }
@@ -151,7 +151,7 @@ export function captureTurnChanges(dest, label, outDir) {
     turnPatch = path.join(outDir, 'turn.patch');
     fs.writeFileSync(turnPatch, git(dest, ['diff', '--cached', '--binary', 'HEAD']));
     stat = git(dest, ['diff', '--cached', '--shortstat', 'HEAD']).trim();
-    git(dest, ['-c', 'user.name=agy-bridge', '-c', 'user.email=agy-bridge@localhost', 'commit', '-q', '--no-verify', '-m', label]);
+    git(dest, ['-c', 'user.name=agy-delegate', '-c', 'user.email=agy-delegate@localhost', 'commit', '-q', '--no-verify', '-m', label]);
   }
   const cum = git(dest, ['diff', '--binary', BASELINE_TAG, 'HEAD']);
   if (cum.trim()) { cumulativePatch = path.join(outDir, 'cumulative.patch'); fs.writeFileSync(cumulativePatch, cum); }

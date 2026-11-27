@@ -1,10 +1,40 @@
 {
-  "name": "claude-agy-bridge",
+  "name": "agy-delegate",
   "version": "0.1.0",
-  "description": "Delegación mínima y verificable de Claude Code a Antigravity CLI (agy)",
+  "description": "Delegate engineering work from Claude Code or Codex to Antigravity CLI (Gemini), with verified reports, per-turn diffs, safe revert and quota guards.",
+  "license": "MIT",
+  "author": "csalhuaa",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/csalhuaa/agy-delegate.git"
+  },
+  "homepage": "https://github.com/csalhuaa/agy-delegate#readme",
+  "bugs": "https://github.com/csalhuaa/agy-delegate/issues",
   "type": "module",
-  "private": true,
-  "bin": { "agy-bridge": "bin/agy-bridge.mjs" },
-  "engines": { "node": ">=22" },
-  "scripts": { "test": "node --test test/*.test.mjs" }
+  "bin": {
+    "agy-delegate": "bin/agy-delegate.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "config",
+    "skill",
+    "LICENSE",
+    "README.md"
+  ],
+  "keywords": [
+    "claude-code",
+    "antigravity",
+    "agy",
+    "gemini",
+    "cli",
+    "delegation",
+    "bridge"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
 }

@@ -24,7 +24,7 @@ function tmpRepo() {
 }
 
 // Líneas copiadas de un log real de agy 1.5.14 (ejecución -p reanudando una conversación).
-const REAL_LOG = String.raw`I1121 21:37:36.351725       1 server.go:315] Creating CLI server backend: product=antigravity workspaceDirs=[C:\Users\LENOVO\AppData\Local\Temp\agy-claude-smoke] appDataDir=C:\Users\LENOVO\.gemini\antigravity-cli languageServer=true codeAssist=true
+const REAL_LOG = String.raw`I1121 21:37:36.351725       1 server.go:315] Creating CLI server backend: product=antigravity workspaceDirs=[C:\Users\user\AppData\Local\Temp\agy-claude-smoke] appDataDir=C:\Users\user\.gemini\antigravity-cli languageServer=true codeAssist=true
 I1121 21:37:36.391898       1 printmode.go:209] Print mode: starting (promptLength=82, model="gemini-3.8-flash-medium", conversationID="77e66f24-77f6-48c8-9c48-539519347ab3")
 I1121 21:37:36.402124       1 cli_setting_manager.go:98] CLI settings initialized: permissions=<nil>, toolPermission=always-proceed
 I1121 21:37:40.515982     693 model_config_manager.go:375] Propagating selected model override to backend: label="Gemini 3.8 Flash (Medium)"
@@ -35,7 +35,7 @@ I1121 21:37:44.023643    2067 http_helpers.go:760] URL: https://daily-cloudcode-
 test('parseAgyLog interpreta el log real de agy 1.5.14', () => {
   const p = parseAgyLog(REAL_LOG);
   assert.equal(p.toolPermission, 'always-proceed');
-  assert.deepEqual(p.workspaceDirs, ['C:\\Users\\LENOVO\\AppData\\Local\\Temp\\agy-claude-smoke']);
+  assert.deepEqual(p.workspaceDirs, ['C:\\Users\\user\\AppData\\Local\\Temp\\agy-claude-smoke']);
   assert.equal(p.requestedModel, 'gemini-3.8-flash-medium');
   assert.equal(p.requestedConversation, '77e66f24-77f6-48c8-9c48-539519347ab3');
   assert.deepEqual(p.resumed, ['77e66f24-77f6-48c8-9c48-539519347ab3']);
@@ -75,8 +75,8 @@ test('denyReason excluye secretos pero no ejemplos', () => {
 });
 
 test('sanitizedEnv elimina rutas de facturación por API y tokens', () => {
-  const { env, removed } = sanitizedEnv({ PATH: 'x', GEMINI_API_KEY: 'k', GITHUB_TOKEN: 't', AWS_SECRET_ACCESS_KEY: 's', USERPROFILE: 'u', AGY_BRIDGE_STATE: 'st' });
-  assert.deepEqual(Object.keys(env).sort(), ['AGY_BRIDGE_STATE', 'PATH', 'USERPROFILE']);
+  const { env, removed } = sanitizedEnv({ PATH: 'x', GEMINI_API_KEY: 'k', GITHUB_TOKEN: 't', AWS_SECRET_ACCESS_KEY: 's', USERPROFILE: 'u', AGY_DELEGATE_STATE: 'st' });
+  assert.deepEqual(Object.keys(env).sort(), ['AGY_DELEGATE_STATE', 'PATH', 'USERPROFILE']);
   assert.equal(removed.length, 3);
 });
 
@@ -110,7 +110,7 @@ test('parseStream con la salida real de agy 1.5.14 (evento anidado, comando dene
   assert.equal(s.parseErrors, 0);
   assert.equal(s.result.status, 'SUCCESS');
   assert.equal(s.result.response, '');
-  assert.equal(s.result.conversation_id, 'e9ce4883-b50f-4ffd-83ae-59558f2b97ef');
+  assert.equal(s.result.conversation_id, '22222222-2222-4222-8222-222222222222');
   assert.deepEqual(s.result.denied_actions, [{ action: 'command', display_name: 'Bash' }]);
   assert.equal(s.result.usage.total_tokens, 19952);
   assert.deepEqual(s.toolCalls.map((c) => `${c.name}:${c.status}`), ['run_command:ERROR', 'read_file:DONE', 'read_file:DONE', 'read_file:DONE']);
@@ -136,7 +136,7 @@ test('fingerprint detecta cambios de contenido con igual tamaño y mtime', () =>
   // Fechas fijas en segundos enteros: con objetos Date, utimes pierde la fracción de ms en Windows.
   const T = 1_700_000_000;
   try {
-    // Repo propio para aislar de .git/info/exclude del workspace padre (que ignora .agy-bridge/).
+    // Repo propio para aislar de .git/info/exclude del workspace padre (que ignora .agy-delegate/).
     git(dir, ['init', '-q']);
     const file = path.join(dir, 'app.js');
     fs.writeFileSync(file, 'export const f = (a, b) => a - b;\n');
@@ -500,10 +500,10 @@ test('verifyReport tolera separadores omitidos y elipsis fieles sin aceptar coma
 
 test('outsideWorkspacePaths ignora salidas generadas de la propia conversación y señala otras rutas', () => {
   const repo = 'D:\\mi-repo';
-  const convOut = 'C:\\Users\\LENOVO\\.gemini\\antigravity-cli\\brain\\conv-1\\.system_generated';
+  const convOut = 'C:\\Users\\user\\.gemini\\antigravity-cli\\brain\\conv-1\\.system_generated';
   const calls = [
     { name: 'read_file', params: { Path: `${convOut}\\steps\\12\\output.txt` } },
-    { name: 'read_file', params: { Path: 'C:\\Users\\LENOVO\\.gemini\\antigravity-cli\\brain\\conv-2\\.system_generated\\steps\\1\\output.txt' } },
+    { name: 'read_file', params: { Path: 'C:\\Users\\user\\.gemini\\antigravity-cli\\brain\\conv-2\\.system_generated\\steps\\1\\output.txt' } },
     { name: 'read_file', params: { Path: 'D:\\otro-repo\\README.md' } },
   ];
   const out = outsideWorkspacePaths(calls, [repo, convOut]);

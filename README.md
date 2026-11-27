@@ -1,4 +1,4 @@
-# claude-agy-bridge (V1.1)
+# agy-delegate (V1.1)
 
 Colaboración **Claude Code ↔ Antigravity CLI (`agy`)** en el mismo repositorio para ahorrar cuota de Claude.
 Node ≥ 22, sin dependencias. Usa tu sesión OAuth y tu perfil habitual de `agy` (suscripción Google AI Pro).
@@ -6,7 +6,7 @@ Node ≥ 22, sin dependencias. Usa tu sesión OAuth y tu perfil habitual de `agy
 ## Arquitectura
 
 ```
-Claude ──(Bash)──> bin/agy-bridge.mjs ──> agy -p … --settings <sesión> (cwd = el repo real; --isolation copy: copia)
+Claude ──(Bash)──> bin/agy-delegate.mjs ──> agy -p … --settings <sesión> (cwd = el repo real; --isolation copy: copia)
                         │                      │
                         │  log de agy ─> guardas en vivo: permiso efectivo, modelo y grupo de cuota,
                         │                ruta de suscripción, conversación, workspace
@@ -19,7 +19,7 @@ Claude ──(Bash)──> bin/agy-bridge.mjs ──> agy -p … --settings <ses
 
 | Pieza | Archivo |
 |---|---|
-| CLI (`start`, `continue`, `verify`, `revert`, `show`, `outcome`, `stats`, `quota`, `sessions`, `cancel`, `drop`, `doctor`, `skill`) | `bin/agy-bridge.mjs` |
+| CLI (`start`, `continue`, `verify`, `revert`, `show`, `outcome`, `stats`, `quota`, `sessions`, `cancel`, `drop`, `doctor`, `skill`) | `bin/agy-delegate.mjs` |
 | Turno de delegación (bloqueos, prechequeos, clasificación, registro) | `src/delegate.mjs` |
 | Proceso agy, timeout/cancelación (taskkill /T /F), parser de log y stream, ocultación de credenciales | `src/agy.mjs` |
 | Modo directo: árboles git con índice temporal, diff y reversión por turno | `src/tree.mjs` |
@@ -110,8 +110,8 @@ compilar-probar el coste crece con cada comando, que es lo que notas en tu uso h
 
 Decisión V1:
 - **Sandbox activado por defecto, como interruptor único** (`config/profiles.json` → `sandbox.enabled`, o
-  `AGY_BRIDGE_SANDBOX=0` para una sesión). El log de agy confirma si se activó y el resumen avisa si no.
-- **Pruebas pesadas en nativo.** En modo directo Claude puede ejecutar las pruebas en el propio repo. `agy-bridge
+  `AGY_DELEGATE_SANDBOX=0` para una sesión). El log de agy confirma si se activó y el resumen avisa si no.
+- **Pruebas pesadas en nativo.** En modo directo Claude puede ejecutar las pruebas en el propio repo. `agy-delegate
   verify --session N --cmd "CMD"` hace lo mismo y, si fallan, envía la salida a Gemini en el siguiente `continue`.
   - Solo se ejecuta sobre el árbol exacto que dejó el último turno.
   - El comando lo escribe Claude o tú; nunca se toma del informe de Gemini.
@@ -140,11 +140,11 @@ Decisión V1:
 ## Skill de Claude Code (V1)
 
 ```powershell
-node bin/agy-bridge.mjs skill install     # unión ~/.claude/skills/agy-delegate + 1 línea @import en ~/.claude/CLAUDE.md
-node bin/agy-bridge.mjs skill status
-node bin/agy-bridge.mjs skill uninstall   # quita la unión y esa línea exacta; no toca nada ajeno
+node bin/agy-delegate.mjs skill install     # unión ~/.claude/skills/agy-delegate + 1 línea @import en ~/.claude/CLAUDE.md
+node bin/agy-delegate.mjs skill status
+node bin/agy-delegate.mjs skill uninstall   # quita la unión y esa línea exacta; no toca nada ajeno
 ```
-**Instrucción persistente.** La línea `@D:/claude-agy-bridge/skill/claude-md-agy.md` en `~/.claude/CLAUDE.md` añade
+**Instrucción persistente.** La línea `@<ruta del paquete>/skill/claude-md-agy.md` en `~/.claude/CLAUDE.md` añade
 un punto de control: antes de la primera edición, o de una investigación amplia, Claude invoca la skill y decide
 si delega. Se probó con sesiones nuevas de `claude -p`:
 - solo con la skill y una instrucción genérica, Claude se puso a editar directamente;
@@ -212,22 +212,22 @@ trabajo que a Claude le costaría bastante más.
 ## Uso
 
 ```powershell
-node bin/agy-bridge.mjs doctor                      # agy, modelos, permisos efectivos y cuota (0 tokens)
-node bin/agy-bridge.mjs quota
-node bin/agy-bridge.mjs start --repo D:\proyecto --session auth-bug --kind bug-hunt --task "…"
-node bin/agy-bridge.mjs start --repo D:\proyecto --session retoma --conversation <ID-de-agy> --task "…"
-node bin/agy-bridge.mjs continue --session auth-bug --task "Profundiza en F2"
-node bin/agy-bridge.mjs start --repo D:\proyecto --session fix --mode write --kind impl --task "…"
-node bin/agy-bridge.mjs show <RUN_ID> --section patch      # diff del turno (ya está aplicado en el repo)
-node bin/agy-bridge.mjs verify --session fix --cmd "npm test"   # opcional: si falla, vuelve a Gemini en continue
-node bin/agy-bridge.mjs revert <RUN_ID>                    # deshacer el turno si nadie tocó esos archivos después
-node bin/agy-bridge.mjs show <RUN_ID> --section findings   # summary|findings|changes|commands|uncertainties|next|patch|prompt|raw
-node bin/agy-bridge.mjs outcome <RUN_ID> --result accepted --note "…" [--close]  # --close limpia sesión y .db creado por el puente
-node bin/agy-bridge.mjs sessions [--repo D:\proyecto]      # lista sesiones con tamaño .db y última actividad
-node bin/agy-bridge.mjs stats
-node bin/agy-bridge.mjs prune [--keep 20] [--dry-run]      # limpia runs antiguos y copias huérfanas (conserva ledger.jsonl)
-node bin/agy-bridge.mjs drop --session fix [--delete-conv] # --delete-conv borra .db solo si lo creó el puente
-node bin/agy-bridge.mjs start --repo D:\proyecto --isolation copy --session paralelo --task "…"   # copia desechable
+node bin/agy-delegate.mjs doctor                      # agy, modelos, permisos efectivos y cuota (0 tokens)
+node bin/agy-delegate.mjs quota
+node bin/agy-delegate.mjs start --repo D:\proyecto --session auth-bug --kind bug-hunt --task "…"
+node bin/agy-delegate.mjs start --repo D:\proyecto --session retoma --conversation <ID-de-agy> --task "…"
+node bin/agy-delegate.mjs continue --session auth-bug --task "Profundiza en F2"
+node bin/agy-delegate.mjs start --repo D:\proyecto --session fix --mode write --kind impl --task "…"
+node bin/agy-delegate.mjs show <RUN_ID> --section patch      # diff del turno (ya está aplicado en el repo)
+node bin/agy-delegate.mjs verify --session fix --cmd "npm test"   # opcional: si falla, vuelve a Gemini en continue
+node bin/agy-delegate.mjs revert <RUN_ID>                    # deshacer el turno si nadie tocó esos archivos después
+node bin/agy-delegate.mjs show <RUN_ID> --section findings   # summary|findings|changes|commands|uncertainties|next|patch|prompt|raw
+node bin/agy-delegate.mjs outcome <RUN_ID> --result accepted --note "…" [--close]  # --close limpia sesión y .db creado por el puente
+node bin/agy-delegate.mjs sessions [--repo D:\proyecto]      # lista sesiones con tamaño .db y última actividad
+node bin/agy-delegate.mjs stats
+node bin/agy-delegate.mjs prune [--keep 20] [--dry-run]      # limpia runs antiguos y copias huérfanas (conserva ledger.jsonl)
+node bin/agy-delegate.mjs drop --session fix [--delete-conv] # --delete-conv borra .db solo si lo creó el puente
+node bin/agy-delegate.mjs start --repo D:\proyecto --isolation copy --session paralelo --task "…"   # copia desechable
 ```
 Modo copia: el parche se aplica con el `applyHint` de `show --section changes`. Con `--link node_modules`, la
 unión es escribible y apunta al original, así que queda fuera de la protección de la copia (el resumen lo avisa).

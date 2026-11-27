@@ -7,7 +7,7 @@ import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const BIN = path.join(HERE, '..', 'bin', 'agy-bridge.mjs');
+const BIN = path.join(HERE, '..', 'bin', 'agy-delegate.mjs');
 const FAKE = path.join(HERE, 'fake-agy.mjs');
 
 function sandbox() {
@@ -31,9 +31,9 @@ const git = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' });
 
 function envFor(sb, extra = {}) {
   return {
-    ...process.env, AGY_BRIDGE_STATE: sb.state, AGY_BRIDGE_AGY_HOME: sb.agyHome,
-    AGY_BRIDGE_AGY_CMD: JSON.stringify([process.execPath, FAKE]), FAKE_AGY_ARGS_OUT: sb.argsOut,
-    AGY_BRIDGE_USAGE_CACHE_SEC: '0', ...extra, // cada prueba controla /usage; la caché se prueba aparte
+    ...process.env, AGY_DELEGATE_STATE: sb.state, AGY_DELEGATE_AGY_HOME: sb.agyHome,
+    AGY_DELEGATE_AGY_CMD: JSON.stringify([process.execPath, FAKE]), FAKE_AGY_ARGS_OUT: sb.argsOut,
+    AGY_DELEGATE_USAGE_CACHE_SEC: '0', ...extra, // cada prueba controla /usage; la caché se prueba aparte
   };
 }
 
@@ -148,7 +148,7 @@ describe('sesiones nuevas y reanudadas', () => {
   });
 
   test('tope absoluto de turnos y aviso de historial largo', () => {
-    const lim = { AGY_BRIDGE_LIMITS: JSON.stringify({ maxTurnsPerSession: 6, warnTurnsFrom: 6 }) };
+    const lim = { AGY_DELEGATE_LIMITS: JSON.stringify({ maxTurnsPerSession: 6, warnTurnsFrom: 6 }) };
     const r6 = cli(sb, ['continue', '--session', 'demo', '--task', 'x'], { ...lim, FAKE_AGY_REPORT: goodReport() });
     assert.equal(r6.code, 0, r6.err);
     assert.match(r6.out, /turno 6: el historial encarece/);
@@ -662,7 +662,7 @@ describe('permisos nativos (Auto + request-review + sandbox), motor emulado seg�
     const home = path.join(sb.root, 'home');
     fs.mkdirSync(path.join(home, '.ssh'), { recursive: true });
     fs.writeFileSync(path.join(home, '.ssh', 'id_rsa'), 'PRIVATE');
-    const env = { AGY_BRIDGE_USER_HOME: home };
+    const env = { AGY_DELEGATE_USER_HOME: home };
     const r = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { ...env, ...tools(tc('view_file', { AbsolutePath: path.join(home, '.ssh', 'id_rsa') })) });
     assert.equal(r.code, 3, r.out);
     assert.match(r.out, /agy denegó Read/);
@@ -725,7 +725,7 @@ describe('V1: sandbox, rendimiento y skill', () => {
     assert.doesNotMatch(on.out, /sandbox/);
     assert.deepEqual(lastRun(sb).sandbox, { requested: true, effective: true });
     fs.mkdirSync(path.join(sb.repo, 'deps')); // vacío: no se copia; se enlaza como se haría con node_modules
-    const off = cli(sb, ['start', '--repo', sb.repo, '--isolation', 'copy', '--task', 'x', '--link', 'deps'], { AGY_BRIDGE_SANDBOX: '0', FAKE_AGY_REPORT: goodReport() });
+    const off = cli(sb, ['start', '--repo', sb.repo, '--isolation', 'copy', '--task', 'x', '--link', 'deps'], { AGY_DELEGATE_SANDBOX: '0', FAKE_AGY_REPORT: goodReport() });
     assert.equal(off.code, 0, off.out);
     a = args(sb);
     assert.ok(!a.argv.includes('--sandbox'));
@@ -743,7 +743,7 @@ describe('V1: sandbox, rendimiento y skill', () => {
   test('/usage: la consulta posterior sirve de previa a la siguiente ejecución (1 consulta por ejecución)', () => {
     const sb = sandbox();
     const log = path.join(sb.root, 'usage.log');
-    const env = { FAKE_AGY_USAGE_LOG: log, FAKE_AGY_REPORT: goodReport(), AGY_BRIDGE_USAGE_CACHE_SEC: '600' };
+    const env = { FAKE_AGY_USAGE_LOG: log, FAKE_AGY_REPORT: goodReport(), AGY_DELEGATE_USAGE_CACHE_SEC: '600' };
     assert.equal(cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], env).code, 0);
     assert.equal(fs.readFileSync(log, 'utf8').trim().split('\n').length, 2);
     assert.equal(cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], env).code, 0);
@@ -776,7 +776,7 @@ describe('V1: sandbox, rendimiento y skill', () => {
     const claudeMd = path.join(sb.root, 'CLAUDE.md');
     const ajeno = '@RTK.md\r\n\r\n# Mis reglas\r\nno tocar\r\n';
     fs.writeFileSync(claudeMd, ajeno);
-    const env = { AGY_BRIDGE_SKILLS_DIR: dir, AGY_BRIDGE_CLAUDE_MD: claudeMd };
+    const env = { AGY_DELEGATE_SKILLS_DIR: dir, AGY_DELEGATE_CLAUDE_MD: claudeMd };
     assert.match(cli(sb, ['skill', 'status'], env).out, /no instalada\ninstrucción persistente: no/);
     const i = cli(sb, ['skill', 'install'], env);
     assert.equal(i.code, 0, i.err);
@@ -796,6 +796,24 @@ describe('V1: sandbox, rendimiento y skill', () => {
     assert.equal(cli(sb, ['skill', 'install'], env).code, 6);
     assert.equal(cli(sb, ['skill', 'uninstall'], env).code, 6);
     assert.equal(fs.readFileSync(path.join(dir, 'agy-delegate', 'SKILL.md'), 'utf8'), 'mía');
+  });
+
+  test('skill: instalación por copia (paquete npm) con marcador de versión', () => {
+    const sb = sandbox();
+    const dir = path.join(sb.root, 'skills');
+    const claudeMd = path.join(sb.root, 'CLAUDE.md');
+    const env = { AGY_DELEGATE_SKILLS_DIR: dir, AGY_DELEGATE_CLAUDE_MD: claudeMd, AGY_DELEGATE_SKILL_MODE: 'copy' };
+    const dst = path.join(dir, 'agy-delegate');
+    const version = JSON.parse(fs.readFileSync(path.join(HERE, '..', 'package.json'), 'utf8')).version;
+    const i = cli(sb, ['skill', 'install'], env);
+    assert.equal(i.code, 0, i.err);
+    assert.ok(!fs.lstatSync(dst).isSymbolicLink(), 'es una copia, no un enlace');
+    assert.ok(fs.existsSync(path.join(dst, 'SKILL.md')));
+    assert.equal(fs.readFileSync(path.join(dst, '.agy-delegate-installed'), 'utf8').trim(), version);
+    assert.match(cli(sb, ['skill', 'status'], env).out, new RegExp(`copia v${version.replace(/\./g, '\\.')}`));
+    assert.match(cli(sb, ['skill', 'install'], env).out, /ya instalada/);
+    assert.equal(cli(sb, ['skill', 'uninstall'], env).code, 0);
+    assert.ok(!fs.existsSync(dst), 'uninstall borra la copia propia');
   });
 
   test('precisión: ignora brain/<conv>/.system_generated y stats unifica registros previos a V1.1', () => {
@@ -830,7 +848,7 @@ describe('V1: sandbox, rendimiento y skill', () => {
     const bigConv = '44444444-4444-4444-8444-444444444444';
     fs.mkdirSync(path.join(sb.agyHome, 'conversations'), { recursive: true });
     fs.writeFileSync(path.join(sb.agyHome, 'conversations', `${bigConv}.db`), Buffer.alloc(2048));
-    const lim = { AGY_BRIDGE_LIMITS: JSON.stringify({ warnConversationBytes: 512, maxAdoptConversationBytes: 1024 }), FAKE_AGY_REPORT: goodReport() };
+    const lim = { AGY_DELEGATE_LIMITS: JSON.stringify({ warnConversationBytes: 512, maxAdoptConversationBytes: 1024 }), FAKE_AGY_REPORT: goodReport() };
 
     // > maxAdoptConversationBytes: bloqueado sin llamar a agy.
     const blocked = cli(sb, ['start', '--repo', sb.repo, '--session', 'big', '--conversation', bigConv, '--task', 'x'], lim);

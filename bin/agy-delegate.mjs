@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// agy-bridge: delegación mínima y verificable de Claude Code a Antigravity CLI.
+// agy-delegate: delegación mínima y verificable de Claude Code a Antigravity CLI.
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { spawnSync } from 'node:child_process';
 import os from 'node:os';
-import { loadConfig, sanitizedEnv, ROOT } from '../src/config.mjs';
+import { loadConfig, sanitizedEnv, ROOT, defaultStateDir, normalizePath, samePath, isDevCheckout } from '../src/config.mjs';
 import { buildAgySettings } from '../src/permissions.mjs';
 import { delegate, storeUsage, verifySession, revertRun } from '../src/delegate.mjs';
 import { repoRoot } from '../src/tree.mjs';
@@ -13,7 +13,7 @@ import { killTree, isAlive } from '../src/agy.mjs';
 import { queryUsage, quotaCheck, pct } from '../src/models.mjs';
 import { BridgeError, EXIT, UUID_RE, readJson, loadSession, readLock, readLedger, appendLedger, checkName, median } from '../src/store.mjs';
 
-const HELP = `agy-bridge — delega tareas a Antigravity (Gemini) en el repo real (modo directo, por defecto)
+const HELP = `agy-delegate — delega tareas a Antigravity (Gemini) en el repo real (modo directo, por defecto)
 
   start    --repo DIR (--task TEXTO | --task-file F|-) [--session N] [--mode read|write]
            [--kind ETIQUETA] [--tier light|standard|deep|argon] [--model ID] [--allow-argon]
@@ -31,7 +31,7 @@ const HELP = `agy-bridge — delega tareas a Antigravity (Gemini) en el repo rea
            (--close: al dar por cerrada la tarea/PR, limpia la sesión y su .db si lo creó el puente)
   quota    estado de cuota por grupo (agy -p /usage, sin gastar cuota)
   sessions [--repo DIR] | stats | prune [--keep N] [--dry-run] | cancel --session N | drop --session N [--delete-conv] | doctor
-  skill    install | uninstall | status   skill personal de Claude Code (unión a skill/agy-delegate)
+  skill    install | uninstall | status   skill personal de Claude Code (enlace en dev o copia de skill/agy-delegate)
 
 Modelo: --model > --tier > tabla kinds de config/models.json > modo. --allow-argon autoriza usar
 Argon SOLO si el grupo Gemini principal está bajo umbral. Claude/GPT nunca.
@@ -180,7 +180,7 @@ function dropSession(cfg, name, { deleteConv = false, keepAdopted = false } = {}
     throw new BridgeError('adopted_conversation', `No se borra el .db de la conversación adoptada ${s.conversationId ?? ''} (creada fuera del puente). Ejecuta drop sin --delete-conv para quitar solo la sesión del puente.`, EXIT.conflict);
   }
   // Solo se borra la COPIA de una sesión en modo copia; en modo directo el workspace es el repo real.
-  const copyWs = (s.isolation ?? 'copy') === 'copy' && path.resolve(s.ws).toLowerCase().startsWith(path.resolve(cfg.workspacesDir).toLowerCase() + path.sep);
+  const copyWs = (s.isolation ?? 'copy') === 'copy' && normalizePath(s.ws).startsWith(normalizePath(cfg.workspacesDir) + path.sep);
   if (copyWs) fs.rmSync(s.ws, { recursive: true, force: true });
   for (const suf of ['.json', '.fingerprint.json']) fs.rmSync(path.join(cfg.sessionsDir, s.name + suf), { force: true });
   let convMsg = `la conversación ${s.conversationId ?? '-'} sigue en agy`;
@@ -208,11 +208,13 @@ function quota(cfg) {
   return lines.join('\n');
 }
 
-// Skill personal de Claude Code: unión de directorio ~/.claude/skills/agy-delegate → skill/agy-delegate.
-// Reversible (uninstall quita solo la unión) y sin copias que se desincronicen.
+// Skill personal de Claude Code: enlace (junction en win32, dir en POSIX) en checkout de desarrollo
+// o copia recursiva con archivo marcador .agy-delegate-installed cuando se instala como paquete npm.
 // Instrucción persistente breve: UNA línea de import en ~/.claude/CLAUDE.md (el resto del archivo no se toca).
+const SKILL_MARKER = '.agy-delegate-installed';
+
 function claudeMdHook() {
-  const file = process.env.AGY_BRIDGE_CLAUDE_MD || path.join(os.homedir(), '.claude', 'CLAUDE.md');
+  const file = process.env.AGY_DELEGATE_CLAUDE_MD || path.join(os.homedir(), '.claude', 'CLAUDE.md');
   const line = `@${path.join(ROOT, 'skill', 'claude-md-agy.md').replace(/\\/g, '/')}`;
   const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
   const present = text.split(/\r?\n/).some((l) => l.trim() === line);
@@ -221,41 +223,80 @@ function claudeMdHook() {
 
 function skill(cfg, action) {
   const src = path.join(ROOT, 'skill', 'agy-delegate');
-  const dir = process.env.AGY_BRIDGE_SKILLS_DIR || path.join(os.homedir(), '.claude', 'skills');
+  const dir = process.env.AGY_DELEGATE_SKILLS_DIR || path.join(os.homedir(), '.claude', 'skills');
   const dst = path.join(dir, 'agy-delegate');
+  const devMode = process.env.AGY_DELEGATE_SKILL_MODE ? process.env.AGY_DELEGATE_SKILL_MODE === 'link' : isDevCheckout(ROOT);
+  const pkgVersion = readJson(path.join(ROOT, 'package.json')).version;
   const st = fs.lstatSync(dst, { throwIfNoEntry: false });
-  const ours = st?.isSymbolicLink() && path.resolve(fs.readlinkSync(dst)).toLowerCase() === path.resolve(src).toLowerCase();
+  const isOurLink = Boolean(st?.isSymbolicLink() && samePath(path.resolve(path.dirname(dst), fs.readlinkSync(dst)), src));
+  const markerPath = path.join(dst, SKILL_MARKER);
+  const isOurCopy = Boolean(st?.isDirectory() && fs.existsSync(markerPath));
+  const installedVersion = isOurCopy ? fs.readFileSync(markerPath, 'utf8').trim() : null;
+  const ours = isOurLink || isOurCopy;
   const hook = claudeMdHook();
   if (action === 'status') {
-    const s = st ? (ours ? `instalada: ${dst} → ${src}` : `existe ${dst} pero NO es la unión de este repo (no se toca)`) : 'no instalada';
+    const s = !st
+      ? 'no instalada'
+      : isOurLink
+        ? `instalada: ${dst} → ${src}`
+        : isOurCopy
+          ? `instalada: ${dst} (copia v${installedVersion || '?'})`
+          : `existe ${dst} pero NO fue instalada por agy-delegate (no se toca)`;
     return `${s}\ninstrucción persistente: ${hook.present ? `sí (${hook.file}: ${hook.line})` : 'no'}`;
   }
   if (action === 'install') {
-    if (st && !ours) throw new BridgeError('skill_conflict', `Ya existe ${dst} y no es la unión de este repo; no se sobrescribe.`, EXIT.conflict);
-    if (!ours) { fs.mkdirSync(dir, { recursive: true }); fs.symlinkSync(src, dst, 'junction'); }
+    if (st && !ours) throw new BridgeError('skill_conflict', `Ya existe ${dst} y no fue instalada por agy-delegate; no se sobrescribe.`, EXIT.conflict);
+    let alreadyInstalled = false;
+    let targetDesc;
+    if (devMode) {
+      alreadyInstalled = isOurLink;
+      if (!isOurLink) {
+        if (isOurCopy) fs.rmSync(dst, { recursive: true, force: true });
+        fs.mkdirSync(dir, { recursive: true });
+        fs.symlinkSync(src, dst, process.platform === 'win32' ? 'junction' : 'dir');
+      }
+      targetDesc = `${dst} → ${src}`;
+    } else {
+      alreadyInstalled = isOurCopy && installedVersion === pkgVersion;
+      if (!alreadyInstalled) {
+        if (isOurLink) fs.rmSync(dst, { recursive: false, force: true });
+        else if (isOurCopy) fs.rmSync(dst, { recursive: true, force: true });
+        fs.mkdirSync(dir, { recursive: true });
+        fs.cpSync(src, dst, { recursive: true });
+        fs.writeFileSync(markerPath, `${pkgVersion}\n`);
+      }
+      targetDesc = `${dst} (copia v${pkgVersion})`;
+    }
     if (!hook.present) {
       const eol = hook.text.includes('\r\n') ? '\r\n' : '\n';
       const sep = hook.text && !hook.text.endsWith('\n') ? eol : '';
       fs.mkdirSync(path.dirname(hook.file), { recursive: true });
       fs.appendFileSync(hook.file, `${sep}${hook.line}${eol}`);
     }
-    return `${ours ? 'ya instalada' : 'instalada'}: ${dst} → ${src}\ninstrucción persistente: ${hook.present ? 'ya estaba' : 'añadida'} en ${hook.file} (${hook.line})\nAbre una sesión nueva de Claude Code para que la cargue. Desinstalar: node bin/agy-bridge.mjs skill uninstall`;
+    return `${alreadyInstalled ? 'ya instalada' : 'instalada'}: ${targetDesc}\ninstrucción persistente: ${hook.present ? 'ya estaba' : 'añadida'} en ${hook.file} (${hook.line})\nAbre una sesión nueva de Claude Code para que la cargue. Desinstalar: ${cfg.cliCmd} skill uninstall`;
   }
   if (action === 'uninstall') {
-    if (st && !ours) throw new BridgeError('skill_conflict', `${dst} no es la unión de este repo; no se borra.`, EXIT.conflict);
-    if (ours) fs.rmSync(dst, { recursive: false, force: true });
+    if (st && !ours) throw new BridgeError('skill_conflict', `${dst} no fue instalada por agy-delegate; no se borra.`, EXIT.conflict);
+    if (isOurLink) fs.rmSync(dst, { recursive: false, force: true });
+    else if (isOurCopy) fs.rmSync(dst, { recursive: true, force: true });
     if (hook.present) {
       // Quita solo esa línea exacta; conserva el resto del archivo y sus finales de línea.
       const kept = hook.text.split(/(?<=\n)/).filter((l) => l.trim() !== hook.line).join('');
       fs.writeFileSync(hook.file, kept);
     }
-    return `desinstalada (${ours ? `se quitó la unión ${dst}` : 'no había unión'}; ${hook.present ? `se quitó la línea de ${hook.file}` : 'sin instrucción persistente'}; skill/agy-delegate sigue intacta)`;
+    const removedDesc = isOurLink ? `se quitó el enlace ${dst}` : isOurCopy ? `se borró la copia ${dst}` : 'no estaba instalada';
+    return `desinstalada (${removedDesc}; ${hook.present ? `se quitó la línea de ${hook.file}` : 'sin instrucción persistente'}; skill/agy-delegate sigue intacta)`;
   }
   throw new BridgeError('usage', 'skill install|uninstall|status', EXIT.usage);
 }
 
 function doctor(cfg) {
   const out = [];
+  out.push(`estado: ${cfg.stateDir}${cfg.legacyState ? ' (heredado)' : ''}`);
+  if (cfg.legacyState) {
+    out.push(`  ⚠ estado heredado en ${cfg.stateDir}; mueve la carpeta a ${path.resolve(defaultStateDir())} para migrar a la nueva ruta de usuario`);
+  }
+  out.push(`configuración de usuario: ${cfg.configDir}${cfg.userConfigFiles.length ? ` (aplicados: ${cfg.userConfigFiles.map((f) => path.basename(f)).join(', ')})` : ' (ninguno aplicado)'}`);
   const { env } = sanitizedEnv();
   const run = (args, timeout = 60000) => spawnSync(cfg.agyCmd[0], [...cfg.agyCmd.slice(1), ...args], { encoding: 'utf8', env, timeout, windowsHide: true, cwd: cfg.stateDir });
   fs.mkdirSync(cfg.stateDir, { recursive: true });
@@ -306,7 +347,7 @@ async function main(argv) {
       const onSig = () => { if (cancel) cancel(); else process.exit(EXIT.cancelled); };
       process.on('SIGINT', onSig);
       process.on('SIGTERM', onSig);
-      process.on('SIGBREAK', onSig);
+      if (process.platform === 'win32') process.on('SIGBREAK', onSig);
       const { exitCode, compact, run } = await delegate(cfg, {
         action: cmd, session: values.session, repo: values.repo, task: readTask(values), mode: values.mode, model: values.model,
         timeoutSec: num(values.timeout, 'timeout'), verify: values.verify,
@@ -392,7 +433,7 @@ async function main(argv) {
 }
 
 main(process.argv.slice(2)).then((code) => { process.exitCode = code; }, (e) => {
-  if (e instanceof BridgeError) { console.error(`agy-bridge [${e.code}]: ${e.message}`); process.exitCode = e.exitCode; }
-  else if (e?.code?.startsWith?.('ERR_PARSE_ARGS')) { console.error(`agy-bridge [usage]: ${e.message}`); process.exitCode = EXIT.usage; }
-  else { console.error(`agy-bridge [internal]: ${e?.stack ?? e}`); process.exitCode = EXIT.failed; }
+  if (e instanceof BridgeError) { console.error(`agy-delegate [${e.code}]: ${e.message}`); process.exitCode = e.exitCode; }
+  else if (e?.code?.startsWith?.('ERR_PARSE_ARGS')) { console.error(`agy-delegate [usage]: ${e.message}`); process.exitCode = EXIT.usage; }
+  else { console.error(`agy-delegate [internal]: ${e?.stack ?? e}`); process.exitCode = EXIT.failed; }
 });

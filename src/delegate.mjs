@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { sanitizedEnv, ROOT } from './config.mjs';
+import { sanitizedEnv, normalizePath, samePath } from './config.mjs';
 import { buildAgySettings, outsideWorkspacePaths, sandboxEnabled, agyFlags } from './permissions.mjs';
 import { runAgy, parseAgyLog, parseStream, isGeminiLabel, excerpt, redact } from './agy.mjs';
 import { createSnapshot, fingerprint, diffFingerprints, captureTurnChanges, gitPrefix, BRIDGE_DIR } from './snapshot.mjs';
@@ -23,7 +23,10 @@ function makeGuard({ expectedPermission, expectedConversation, ws, policy, expec
     const foreign = p.modelLabels.filter((l) => labelFamily(policy, l)?.group !== expectedGroup);
     if (foreign.length) return `model_group_mismatch:${foreign.join('|')}`;
     if (p.usedGeminiApi) return 'api_billing_route';
-    if (p.workspaceDirs && !p.workspaceDirs.join(' ').toLowerCase().includes(ws.toLowerCase())) return 'workspace_mismatch';
+    const wsMatch = p.workspaceDirs && (process.platform === 'win32'
+      ? p.workspaceDirs.join(' ').toLowerCase().includes(ws.toLowerCase())
+      : p.workspaceDirs.join(' ').includes(ws));
+    if (p.workspaceDirs && !wsMatch) return 'workspace_mismatch';
     if (expectedConversation) {
       if (p.conversationNotFound) return 'conversation_not_found';
       if (p.requestedConversation && p.requestedConversation !== expectedConversation) return 'conversation_mismatch';
@@ -50,7 +53,7 @@ export function storeUsage(cfg, u) {
 }
 
 // Bloqueo por repo (modo directo): Claude, verify y revert esperan a que termine el turno de agy.
-const repoLockName = (root) => `repo-${crypto.createHash('sha1').update(path.resolve(root).toLowerCase()).digest('hex').slice(0, 16)}`;
+const repoLockName = (root) => `repo-${crypto.createHash('sha1').update(normalizePath(root)).digest('hex').slice(0, 16)}`;
 const VARIANT_RE = /-(minimal|low|medium|high|max)$/i;
 const idVariant = (id) => (id.match(VARIANT_RE)?.[1] ?? '').toLowerCase() || null;
 const labelVariant = (label) => (label.match(/\(([^)]+)\)\s*$/)?.[1] ?? '').toLowerCase() || null;
@@ -162,7 +165,7 @@ export async function delegate(cfg, opts) {
   if (opts.action === 'start' && existing) throw new BridgeError('session_exists', `La sesión "${name}" ya existe (conv ${existing.conversationId ?? '?'}). Usa "continue" o elige otro nombre.`, EXIT.usage);
   if (opts.action === 'continue' && !existing) throw new BridgeError('session_missing', `No existe la sesión "${name}". No se crea una nueva automáticamente: usa "start".`, EXIT.usage);
   if (!opts.task?.trim()) throw new BridgeError('no_task', 'Falta la tarea (--task o --task-file).', EXIT.usage);
-  if (opts.verify) throw new BridgeError('usage', '--verify ya no se ejecuta al terminar el turno (correría código sin revisar fuera del sandbox). Revisa el parche y después: agy-bridge verify --session N --cmd "CMD".', EXIT.usage);
+  if (opts.verify) throw new BridgeError('usage', '--verify ya no se ejecuta al terminar el turno (correría código sin revisar fuera del sandbox). Revisa el parche y después: agy-delegate verify --session N --cmd "CMD".', EXIT.usage);
 
   const lock = acquireLock(cfg, name);
   const warnings = [...lock.warnings];
@@ -196,10 +199,10 @@ export async function delegate(cfg, opts) {
         quotaBefore = usageCached(cfg, () => queryUsage({ agyCmd: cfg.agyCmd, env, cwd: runDir, model: sel.model, settingsPath: usageSettings }));
         // Falla cerrado: sin /usage no se sabe si se rebasa el umbral (ni si /usage dejó de ser gratuito).
         // Para delegar igualmente, desactívalo a sabiendas: "quota": {"check": false} en config/models.json.
-        if (!quotaBefore.ok) throw new BridgeError('quota_unknown', `No se pudo consultar la cuota (${quotaBefore.error}); no se delega sin control de cuota. Revisa "agy-bridge quota"; para omitir el control a sabiendas: quota.check=false en config/models.json.`, EXIT.quota);
+        if (!quotaBefore.ok) throw new BridgeError('quota_unknown', `No se pudo consultar la cuota (${quotaBefore.error}); no se delega sin control de cuota. Revisa "agy-delegate quota"; para omitir el control a sabiendas: quota.check=false en config/models.json.`, EXIT.quota);
         {
           quotaState = quotaCheck(cfg.models, sel.group, quotaBefore);
-          if (quotaState.unknown) throw new BridgeError('quota_unknown', `${quotaState.blocked.join('; ')}: no se puede comprobar la cuota del modelo elegido; no se delega. Revisa "agy-bridge quota".`, EXIT.quota);
+          if (quotaState.unknown) throw new BridgeError('quota_unknown', `${quotaState.blocked.join('; ')}: no se puede comprobar la cuota del modelo elegido; no se delega. Revisa "agy-delegate quota".`, EXIT.quota);
           warnings.push(...quotaState.warnings);
           if (!quotaState.ok) {
             const alt = cfg.models.fallback[sel.group];
@@ -221,7 +224,7 @@ export async function delegate(cfg, opts) {
     if (!existing) {
       const repo = path.resolve(opts.repo ?? '');
       if (!opts.repo || !fs.statSync(repo, { throwIfNoEntry: false })?.isDirectory()) throw new BridgeError('bad_repo', `--repo no es un directorio: ${opts.repo}`, EXIT.usage);
-      if (repo.toLowerCase().startsWith(cfg.stateDir.toLowerCase())) throw new BridgeError('bad_repo', 'El repo no puede estar dentro del estado del bridge.', EXIT.usage);
+      if (samePath(repo, cfg.stateDir) || normalizePath(repo).startsWith(normalizePath(cfg.stateDir) + path.sep)) throw new BridgeError('bad_repo', 'El repo no puede estar dentro del estado del bridge.', EXIT.usage);
       // Adoptar una conversación existente de agy (p. ej. creada en tu Antigravity habitual): se reanuda
       // tal cual, pero trabajando sobre el snapshot del repo indicado.
       if (opts.conversation) {
@@ -492,9 +495,9 @@ export async function delegate(cfg, opts) {
       toolCallCount: stream.toolCalls.length, toolCalls: stream.toolCalls, streamEvents: stream.events, report, reportIssues, verification, verifyCmd: null,
       changes: { files: changes.files, stat: changes.stat, turnPatch: changes.turnPatch, cumulativePatch: patch },
       patch, applyHint: !direct && patch && session.gitPrefix ? `git -C "${session.gitPrefix.top}" apply --3way ${session.gitPrefix.prefix ? `--directory="${session.gitPrefix.prefix.replace(/\/$/, '')}" ` : ''}"${patch}"` : null,
-      revertHint: direct && patch ? `node "${path.join(ROOT, 'bin', 'agy-bridge.mjs')}" revert ${runId}` : null,
+      revertHint: direct && patch ? `${cfg.cliCmd} revert ${runId}` : null,
       stderrTail: excerpt(redact(res.stderr.slice(-2000)), 2000), promptChars: prompt.length,
-      detailsCmd: `node "${path.join(ROOT, 'bin', 'agy-bridge.mjs')}" show ${runId} --section findings|changes|commands|uncertainties|next|raw`,
+      detailsCmd: `${cfg.cliCmd} show ${runId} --section findings|changes|commands|uncertainties|next|raw`,
     };
     const compact = renderCompact(run);
     run.compactChars = compact.length;

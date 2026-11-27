@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 const argv = process.argv.slice(2);
 const opt = (name) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined; };
 const E = process.env;
-const home = E.AGY_BRIDGE_AGY_HOME;
+const home = E.AGY_DELEGATE_AGY_HOME;
 const logFile = opt('--log-file');
 const log = (msg) => logFile && fs.appendFileSync(logFile, `I1121 21:37:36.000000       1 fake.go:1] ${msg}\n`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

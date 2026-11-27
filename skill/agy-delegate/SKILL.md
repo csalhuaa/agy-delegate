@@ -3,9 +3,9 @@ name: agy-delegate
 description: Delegate real engineering work to Gemini (Antigravity CLI, agy) working directly in the same repository, to save Claude quota - investigations across many files, debugging and root-cause analysis, implementations, refactors, writing and running tests, and independent reviews of complex changes Claude made. Gemini is a trusted, capable collaborator with the same project environment. Before starting any substantial engineering task, use this skill to decide whether to hand it (or part of it) to Gemini; also when the user gives an Antigravity conversation ID. Skip trivial tasks and decisions the user must make.
 ---
 
-# Colaborar con Gemini (Antigravity) mediante agy-bridge
+# Colaborar con Gemini (Antigravity) mediante agy-delegate
 
-`node D:/claude-agy-bridge/bin/agy-bridge.mjs` (abreviado `$B`) lanza Gemini con la suscripción de Antigravity
+`agy-delegate` (abreviado `$B`; en un checkout de desarrollo sin `npm link`: `node <ruta>/bin/agy-delegate.mjs`) lanza Gemini con la suscripción de Antigravity
 **en el mismo repositorio en el que trabajas**: mismas dependencias, `.env`, configuración y pruebas. Gemini es
 un colaborador de confianza y competente. Investiga, edita, refactoriza, depura y ejecuta pruebas con los
 permisos nativos de Antigravity (Auto). Tú recibes un resumen compacto con evidencias comprobadas y el diff
@@ -56,7 +56,7 @@ Gemini **no ve esta conversación**. Un buen brief evita vueltas y retrabajo; es
 4. **Criterio de terminado:** pruebas a pasar o preguntas concretas a responder (en `review`, pide reportar solo
    defectos reales con `severity` honesta y `findings: []` si no hay bugs).
 ```bash
-B="node D:/claude-agy-bridge/bin/agy-bridge.mjs"
+B="agy-delegate"
 $B start --repo "<ruta del repo>" --session <nombre-corto> --kind <tipo> [--mode write] --task-file - <<'EOF'
 <brief>
 EOF

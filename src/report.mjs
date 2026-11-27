@@ -13,9 +13,9 @@ export function buildPrompt({ mode, task, turn, isolation = 'direct', omittedCou
     'You are an engineering agent collaborating with another agent (Claude), which delegated this task to you and will review your report.',
     direct
       ? 'WORKSPACE: your current directory is the real project repository, with its dependencies, local configuration and environment. Work as you normally would: read, search, edit, use the installed dependencies and run tests, scripts and builds. The reviewer is not editing files while you work.'
-      : 'WORKSPACE: your current directory is a disposable snapshot copy of the user repository. You may read, search and run commands here (tests, scripts, builds). Put scratch files in .agy-bridge/tmp/.',
+      : 'WORKSPACE: your current directory is a disposable snapshot copy of the user repository. You may read, search and run commands here (tests, scripts, builds). Put scratch files in .agy-delegate/tmp/.',
     mode === 'read'
-      ? `MODE: INVESTIGATE. Do not modify project files${direct ? '' : ' (scratch files in .agy-bridge/tmp/ are fine)'}. Running tests or scripts to confirm hypotheses is encouraged.`
+      ? `MODE: INVESTIGATE. Do not modify project files${direct ? '' : ' (scratch files in .agy-delegate/tmp/ are fine)'}. Running tests or scripts to confirm hypotheses is encouraged.`
       : `MODE: IMPLEMENT. Edit the files you need and run the relevant tests yourself. ${direct ? 'Leave your changes in the working tree: the reviewer sees each turn as a diff.' : 'Your changes are captured with git and reviewed before reaching the real repository.'}`,
     direct
       ? 'GIT: do not commit, stage, stash, reset, checkout or switch branches, and do not delete files you did not create for this task: the user may have uncommitted work in progress.'
@@ -25,7 +25,7 @@ export function buildPrompt({ mode, task, turn, isolation = 'direct', omittedCou
     'Never copy secret values (from .env, credentials or config files) into your report or summaries; refer to them by name.',
   ];
   if (adoptedFrom) lines.push(`This conversation continues earlier work that referred to ${adoptedFrom}. That location is not available now: the same repository is in your current directory; use relative paths.`);
-  if (omittedCount) lines.push(`${omittedCount} files were omitted from the snapshot (sensitive or too large); list in .agy-bridge/omitted.txt. Do not try to locate them elsewhere.`);
+  if (omittedCount) lines.push(`${omittedCount} files were omitted from the snapshot (sensitive or too large); list in .agy-delegate/omitted.txt. Do not try to locate them elsewhere.`);
   if (turn > 1) lines.push(`This is follow-up turn ${turn} of the same investigation. Reuse what you already learned; do not redo work.`);
   // La verificación pesada la ejecuta el puente fuera del agente (a velocidad nativa); su resultado vuelve aquí.
   if (verifyFeedback) lines.push(`After your previous turn the reviewer ran \`${verifyFeedback.command}\`: exit ${verifyFeedback.exitCode}. Output tail:\n${verifyFeedback.tail}`);
@@ -235,7 +235,7 @@ export function verifyReport({ report, ws, mode, actualChanges, toolCalls, verif
   else if (problems.length || report.status !== 'completed') verdict = 'partial';
   else if (mode === 'write' && !verifyCmd) verdict = 'partial';
   else verdict = 'corroborated';
-  if (mode === 'write' && !verifyCmd) problems.push('cambios aún sin verificar: revisa el diff y ejecuta las pruebas (agy-bridge verify las devuelve a Gemini)');
+  if (mode === 'write' && !verifyCmd) problems.push('cambios aún sin verificar: revisa el diff y ejecuta las pruebas (agy-delegate verify las devuelve a Gemini)');
 
   return { verdict, problems, findings, changes, commands, tests, counts: { findings: findings.length, corroborated } };
 }
@@ -246,7 +246,7 @@ const clip = (s, n) => { const t = norm(s); return t.length > n ? `${t.slice(0, 
 export function renderCompact(run) {
   const L = [];
   const v = run.verification;
-  L.push(`agy-bridge ${run.runId} · sesión ${run.session} · conv ${run.conversationId ?? '?'}${run.newConversation ? ' (nueva)' : ' (reanudada)'} · turno ${run.turn}`);
+  L.push(`agy-delegate ${run.runId} · sesión ${run.session} · conv ${run.conversationId ?? '?'}${run.newConversation ? ' (nueva)' : ' (reanudada)'} · turno ${run.turn}`);
   const u = run.agyReported?.turnUsage ?? run.agyReported?.usage;
   const totalTok = u?.total_tokens;
   const cumTok = run.agyReported?.usage?.total_tokens;
@@ -260,7 +260,7 @@ export function renderCompact(run) {
   const failedTools = (run.toolCalls ?? []).filter((c) => c.status === 'ERROR');
   if (failedTools.length) L.push(`herramientas denegadas/fallidas: ${failedTools.map((c) => `${c.name}${c.error ? ` (${clip(c.error, 80)})` : ''}`).slice(0, 3).join('; ')}`);
   if (run.warnings?.length) L.push(`avisos: ${run.warnings.join(' | ')}`);
-  if (run.snapshotOmitted) L.push(`snapshot: ${run.snapshotOmitted} archivo(s) omitidos (secretos o >1 MB; ver .agy-bridge/omitted.txt)`);
+  if (run.snapshotOmitted) L.push(`snapshot: ${run.snapshotOmitted} archivo(s) omitidos (secretos o >1 MB; ver .agy-delegate/omitted.txt)`);
   if (!run.report) { L.push(`detalles: ${run.detailsCmd}`); return redact(L.join('\n')); }
   L.push(`resumen (agente, estado declarado: ${run.report.status}): ${clip(run.report.summary, 600)}`);
   if (v.findings.length) {
