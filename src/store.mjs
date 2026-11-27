@@ -14,7 +14,7 @@ const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function checkName(name) {
-  if (!NAME_RE.test(name ?? '')) throw new BridgeError('bad_session', `Nombre de sesión inválido: "${name}" (usa [a-z0-9._-], máx. 64)`, EXIT.usage);
+  if (!NAME_RE.test(name ?? '')) throw new BridgeError('bad_session', `Invalid session name: "${name}" (use [a-z0-9._-], max 64)`, EXIT.usage);
   return name;
 }
 
@@ -35,7 +35,7 @@ export function loadSession(cfg, name) {
 export function saveSession(cfg, s) { writeJsonAtomic(sessionFile(cfg, s.name), s); }
 
 // Bloqueo exclusivo por sesión: impide dos turnos simultáneos sobre la misma conversación.
-export function acquireLock(cfg, name, what = `La sesión "${name}"`) {
+export function acquireLock(cfg, name, what = `Session "${name}"`) {
   fs.mkdirSync(cfg.sessionsDir, { recursive: true });
   const lockPath = path.join(cfg.sessionsDir, `${checkName(name)}.lock`);
   const warnings = [];
@@ -55,14 +55,14 @@ export function acquireLock(cfg, name, what = `La sesión "${name}"`) {
       let held = {};
       try { held = readJson(lockPath); } catch { /* bloqueo corrupto */ }
       if (held.pid && isAlive(held.pid)) {
-        throw new BridgeError('session_busy', `${what} está en uso por el proceso ${held.pid} (desde ${held.startedAt}). Espera a que termine o cancélala con: cancel --session <sesión>`, EXIT.conflict);
+        throw new BridgeError('session_busy', `${what} is in use by process ${held.pid} (since ${held.startedAt}). Wait for it to finish or cancel it with: cancel --session <session>`, EXIT.conflict);
       }
-      if (held.agyPid && isAlive(held.agyPid)) warnings.push(`bloqueo huérfano: agy pid ${held.agyPid} sigue vivo; usa "cancel --session ${name}" si no es esperado`);
-      else warnings.push('se eliminó un bloqueo huérfano de una ejecución anterior interrumpida');
+      if (held.agyPid && isAlive(held.agyPid)) warnings.push(`orphan lock: agy pid ${held.agyPid} is still alive; use "cancel --session ${name}" if that is unexpected`);
+      else warnings.push('removed an orphan lock left by an interrupted run');
       fs.unlinkSync(lockPath);
     }
   }
-  throw new BridgeError('session_busy', `No se pudo bloquear la sesión "${name}"`, EXIT.conflict);
+  throw new BridgeError('session_busy', `Could not lock session "${name}"`, EXIT.conflict);
 }
 
 export function readLock(cfg, name) {

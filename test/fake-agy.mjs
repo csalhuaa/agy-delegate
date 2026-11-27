@@ -7,10 +7,18 @@ import crypto from 'node:crypto';
 const argv = process.argv.slice(2);
 const opt = (name) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined; };
 const E = process.env;
-const home = E.AGY_BRIDGE_AGY_HOME;
+const home = E.AGY_DELEGATE_AGY_HOME;
 const logFile = opt('--log-file');
 const log = (msg) => logFile && fs.appendFileSync(logFile, `I1121 21:37:36.000000       1 fake.go:1] ${msg}\n`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// `agy models`: lista "id<TAB>Etiqueta" (FAKE_AGY_MODELS con ids separados por comas para otros planes).
+if (argv[0] === 'models') {
+  const ids = (E.FAKE_AGY_MODELS ?? 'gemini-3.8-flash-high,gemini-4-neon-medium,gemini-4-neon-high,gemini-4-argon-medium,claude-opus-5-5-high').split(',');
+  const label = (id) => id.replace(/^(.*)-(\w+)$/, (_, b, e) => `${b.split('-').map((w) => w[0].toUpperCase() + w.slice(1)).join(' ')} (${e[0].toUpperCase()}${e.slice(1)})`);
+  process.stdout.write(`Fetching available models...\n${ids.map((id) => `${id}\t${label(id)}`).join('\n')}\n`);
+  process.exit(0);
+}
 
 // Slash command de solo lectura: responde sin turno ni tokens, como agy 1.5.14 real.
 if (opt('--print') === '/usage') {

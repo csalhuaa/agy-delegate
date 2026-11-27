@@ -24,7 +24,7 @@ function tmpRepo() {
 }
 
 // Líneas copiadas de un log real de agy 1.5.14 (ejecución -p reanudando una conversación).
-const REAL_LOG = String.raw`I1121 21:37:36.351725       1 server.go:315] Creating CLI server backend: product=antigravity workspaceDirs=[C:\Users\LENOVO\AppData\Local\Temp\agy-claude-smoke] appDataDir=C:\Users\LENOVO\.gemini\antigravity-cli languageServer=true codeAssist=true
+const REAL_LOG = String.raw`I1121 21:37:36.351725       1 server.go:315] Creating CLI server backend: product=antigravity workspaceDirs=[C:\Users\user\AppData\Local\Temp\agy-claude-smoke] appDataDir=C:\Users\user\.gemini\antigravity-cli languageServer=true codeAssist=true
 I1121 21:37:36.391898       1 printmode.go:209] Print mode: starting (promptLength=82, model="gemini-3.8-flash-medium", conversationID="77e66f24-77f6-48c8-9c48-539519347ab3")
 I1121 21:37:36.402124       1 cli_setting_manager.go:98] CLI settings initialized: permissions=<nil>, toolPermission=always-proceed
 I1121 21:37:40.515982     693 model_config_manager.go:375] Propagating selected model override to backend: label="Gemini 3.8 Flash (Medium)"
@@ -35,7 +35,7 @@ I1121 21:37:44.023643    2067 http_helpers.go:760] URL: https://daily-cloudcode-
 test('parseAgyLog interpreta el log real de agy 1.5.14', () => {
   const p = parseAgyLog(REAL_LOG);
   assert.equal(p.toolPermission, 'always-proceed');
-  assert.deepEqual(p.workspaceDirs, ['C:\\Users\\LENOVO\\AppData\\Local\\Temp\\agy-claude-smoke']);
+  assert.deepEqual(p.workspaceDirs, ['C:\\Users\\user\\AppData\\Local\\Temp\\agy-claude-smoke']);
   assert.equal(p.requestedModel, 'gemini-3.8-flash-medium');
   assert.equal(p.requestedConversation, '77e66f24-77f6-48c8-9c48-539519347ab3');
   assert.deepEqual(p.resumed, ['77e66f24-77f6-48c8-9c48-539519347ab3']);
@@ -75,8 +75,8 @@ test('denyReason excluye secretos pero no ejemplos', () => {
 });
 
 test('sanitizedEnv elimina rutas de facturación por API y tokens', () => {
-  const { env, removed } = sanitizedEnv({ PATH: 'x', GEMINI_API_KEY: 'k', GITHUB_TOKEN: 't', AWS_SECRET_ACCESS_KEY: 's', USERPROFILE: 'u', AGY_BRIDGE_STATE: 'st' });
-  assert.deepEqual(Object.keys(env).sort(), ['AGY_BRIDGE_STATE', 'PATH', 'USERPROFILE']);
+  const { env, removed } = sanitizedEnv({ PATH: 'x', GEMINI_API_KEY: 'k', GITHUB_TOKEN: 't', AWS_SECRET_ACCESS_KEY: 's', USERPROFILE: 'u', AGY_DELEGATE_STATE: 'st' });
+  assert.deepEqual(Object.keys(env).sort(), ['AGY_DELEGATE_STATE', 'PATH', 'USERPROFILE']);
   assert.equal(removed.length, 3);
 });
 
@@ -86,7 +86,8 @@ const REAL_USAGE = {"conversation_id":"","status":"SUCCESS","response":"…","du
 test('queryUsage/quotaCheck interpretan la salida real de /usage; la política cubre todos los modelos', async () => {
   const { queryUsage, quotaCheck, labelFamily, selectModel } = await import('../src/models.mjs');
   const { loadConfig } = await import('../src/config.mjs');
-  const policy = loadConfig().models;
+  // Package policy only: the developer's own user config must not change the result.
+  const policy = loadConfig({ AGY_DELEGATE_CONFIG: fs.mkdtempSync(path.join(os.tmpdir(), 'agyd-cfg-')) }).models;
   const u = queryUsage({ agyCmd: [process.execPath, '-e', `process.stdout.write(${JSON.stringify(JSON.stringify(REAL_USAGE))})`, '--'], env: process.env, cwd: process.cwd(), model: 'x' });
   assert.equal(u.ok, true, u.error);
   assert.equal(u.groups['Gemini 4 Argon'].weekly.remaining, 0.9679787755012512);
@@ -110,7 +111,7 @@ test('parseStream con la salida real de agy 1.5.14 (evento anidado, comando dene
   assert.equal(s.parseErrors, 0);
   assert.equal(s.result.status, 'SUCCESS');
   assert.equal(s.result.response, '');
-  assert.equal(s.result.conversation_id, 'e9ce4883-b50f-4ffd-83ae-59558f2b97ef');
+  assert.equal(s.result.conversation_id, '22222222-2222-4222-8222-222222222222');
   assert.deepEqual(s.result.denied_actions, [{ action: 'command', display_name: 'Bash' }]);
   assert.equal(s.result.usage.total_tokens, 19952);
   assert.deepEqual(s.toolCalls.map((c) => `${c.name}:${c.status}`), ['run_command:ERROR', 'read_file:DONE', 'read_file:DONE', 'read_file:DONE']);
@@ -136,7 +137,7 @@ test('fingerprint detecta cambios de contenido con igual tamaño y mtime', () =>
   // Fechas fijas en segundos enteros: con objetos Date, utimes pierde la fracción de ms en Windows.
   const T = 1_700_000_000;
   try {
-    // Repo propio para aislar de .git/info/exclude del workspace padre (que ignora .agy-bridge/).
+    // Repo propio para aislar de .git/info/exclude del workspace padre (que ignora .agy-delegate/).
     git(dir, ['init', '-q']);
     const file = path.join(dir, 'app.js');
     fs.writeFileSync(file, 'export const f = (a, b) => a - b;\n');
@@ -255,19 +256,19 @@ test('verifyReport distingue observed, exit_mismatch, started_only, failed_in_ag
   ]);
   assert.equal(v.verdict, 'partial');
   assert.equal(v.problems.length, 1);
-  assert.match(v.problems[0], /8 comando\(s\)\/prueba\(s\)/);
+  assert.match(v.problems[0], /8 claimed command\(s\)\/test\(s\)/);
   assert.match(v.problems[0], /3 exit_mismatch/);
   assert.match(v.problems[0], /2 started_only/);
   assert.match(v.problems[0], /2 failed_in_agy/);
   assert.match(v.problems[0], /1 not_observed/);
 
-  // renderCompact expone los nuevos checks en la línea "comandos/pruebas declarados".
+  // renderCompact expone los nuevos checks en la línea "claimed commands/tests".
   const compact = renderCompact({
     runId: 'r1', session: 's', conversationId: 'c', newConversation: true, turn: 1, status: 'completed',
     wallMs: 1000, model: { requested: 'm', verified: true, labels: ['Gemini 4 Neon (Medium)'], group: 'gemini' },
     toolCalls, toolCallCount: toolCalls.length, report: baseReport, verification: v, detailsCmd: 'show r1',
   });
-  const cmdLine = compact.split('\n').find((l) => l.startsWith('comandos/pruebas declarados:'));
+  const cmdLine = compact.split('\n').find((l) => l.startsWith('claimed commands/tests:'));
   assert.ok(cmdLine);
   assert.match(cmdLine, /cmd-mismatch \[exit 0; exit_mismatch \(exit 1\)\]/);
   assert.match(cmdLine, /cmd-active \[exit 0; started_only\]/);
@@ -334,7 +335,7 @@ test('revertTurn: todo o nada; restaura modificados y borrados y quita los cread
     r.w('n.txt', 'nuevo retocado\n');
     const c = revertTurn(r.dir, pre, post);
     assert.equal(c.ok, false);
-    assert.deepEqual(c.conflicts, ['n.txt: cambió después del turno']);
+    assert.deepEqual(c.conflicts, ['n.txt: changed after the turn']);
     assert.equal(fs.readFileSync(path.join(r.dir, 'm.txt'), 'utf8'), 'cambio de Gemini\n');
     r.w('n.txt', 'nuevo\n');
     const ok = revertTurn(r.dir, pre, post);
@@ -423,7 +424,7 @@ test('parseStream suma turnUsage por paso para no inflar tokens en conversacione
     agyReported: { usage: resumed.result.usage, turnUsage: resumed.turnUsage },
     toolCalls: [], toolCallCount: 0, report: null, verification: null, detailsCmd: 'show r1',
   });
-  assert.match(compact, /1500 tokens agy \(turno\)/);
+  assert.match(compact, /1500 agy tokens \(turn\)/);
   assert.doesNotMatch(compact, /5000000/);
 });
 
@@ -500,10 +501,10 @@ test('verifyReport tolera separadores omitidos y elipsis fieles sin aceptar coma
 
 test('outsideWorkspacePaths ignora salidas generadas de la propia conversación y señala otras rutas', () => {
   const repo = 'D:\\mi-repo';
-  const convOut = 'C:\\Users\\LENOVO\\.gemini\\antigravity-cli\\brain\\conv-1\\.system_generated';
+  const convOut = 'C:\\Users\\user\\.gemini\\antigravity-cli\\brain\\conv-1\\.system_generated';
   const calls = [
     { name: 'read_file', params: { Path: `${convOut}\\steps\\12\\output.txt` } },
-    { name: 'read_file', params: { Path: 'C:\\Users\\LENOVO\\.gemini\\antigravity-cli\\brain\\conv-2\\.system_generated\\steps\\1\\output.txt' } },
+    { name: 'read_file', params: { Path: 'C:\\Users\\user\\.gemini\\antigravity-cli\\brain\\conv-2\\.system_generated\\steps\\1\\output.txt' } },
     { name: 'read_file', params: { Path: 'D:\\otro-repo\\README.md' } },
   ];
   const out = outsideWorkspacePaths(calls, [repo, convOut]);

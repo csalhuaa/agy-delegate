@@ -1,0 +1,12 @@
+{
+  "name": "agy-delegate",
+  "owner": { "name": "csalhuaa" },
+  "description": "agy-delegate: delegate engineering work from Claude Code to Gemini via Antigravity CLI.",
+  "plugins": [
+    {
+      "name": "agy-delegate",
+      "source": "./",
+      "description": "Delegate engineering work to Gemini through Antigravity CLI (agy), with verified reports and per-turn diffs."
+    }
+  ]
+}

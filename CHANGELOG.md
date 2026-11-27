@@ -1,0 +1,41 @@
+# Changelog
+
+## 0.2.0 (2026-11-27)
+
+First public-ready version, renamed from `claude-agy-bridge` to `agy-delegate`.
+
+### Added
+- `setup`: one command that runs `init`, installs the skill and rule for the agents found, and runs `doctor`.
+- Plans without Neon (free plan: Hydrogen + Flash) get Hydrogen for the standard and deep tiers.
+- `init`: detects the models and quota groups of your Antigravity plan (`agy models`, `/usage`) and writes a
+  matching model policy to your user config. Tiers use version-agnostic candidate patterns.
+- Codex support: `skill install --agent claude|codex|all`; optional `--instructions` adds a short rule to
+  `~/.claude/CLAUDE.md` (import line) or `~/.codex/AGENTS.md` (delimited block).
+- Claude Code plugin manifests (`.claude-plugin/`).
+- `.agy-delegate.json` per repository: `verify`, opt-in `autoVerify`, `verifyTimeoutSec`, `timeoutSec`.
+- Verdicts `unverified` (write turn without passing tests) and `no_findings` (clean read turn).
+- Task-kind aliases (`implement`, `investigate`, `audit`...) and default timeouts per kind.
+- Styled human output (tables, quota bars, relative reset times, insights in `stats`), `--json` on human
+  commands, Spanish output with `AGY_DELEGATE_LANG=es`.
+- Cross-platform state and config directories, per-platform credential deny rules, CI on Windows, macOS and
+  Linux, type checking with `tsc`.
+
+### Changed
+- All agent-facing output and messages are in English.
+- `--allow-argon` is now `--allow-fallback` (the old flag still works).
+- A write turn with real changes but failing tests is `partial` (was `unsupported`) and counts towards the rework
+  guard.
+- `init` follows `/usage` for separate quota groups: a group the plan no longer reports (Argon, now part of
+  "Gemini Models") is merged into the main group instead of staying blocked, and no fallback is set to the same
+  quota group.
+- Sessions left open are closed automatically after 7 days without activity (on `start` and `prune`;
+  `AGY_DELEGATE_SESSION_TTL_DAYS`, `prune --idle-days`); `drop` no longer refuses a session whose lock was left
+  by a dead process.
+- `sessions` shows a lock left by a dead process as `interrupted` instead of `running`; `doctor` labels quota as
+  remaining.
+- `skill install` no longer edits the agent's global instructions unless `--instructions` is given; links and
+  import lines from the previous layout are migrated.
+
+## 0.1.0
+
+Initial private version for Claude Code on Windows.

@@ -7,7 +7,7 @@ import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const BIN = path.join(HERE, '..', 'bin', 'agy-bridge.mjs');
+const BIN = path.join(HERE, '..', 'bin', 'agy-delegate.mjs');
 const FAKE = path.join(HERE, 'fake-agy.mjs');
 
 function sandbox() {
@@ -30,11 +30,15 @@ const same = (a, b) => fs.realpathSync.native(a).toLowerCase() === fs.realpathSy
 const git = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' });
 
 function envFor(sb, extra = {}) {
-  return {
-    ...process.env, AGY_BRIDGE_STATE: sb.state, AGY_BRIDGE_AGY_HOME: sb.agyHome,
-    AGY_BRIDGE_AGY_CMD: JSON.stringify([process.execPath, FAKE]), FAKE_AGY_ARGS_OUT: sb.argsOut,
-    AGY_BRIDGE_USAGE_CACHE_SEC: '0', ...extra, // cada prueba controla /usage; la caché se prueba aparte
+  const env = {
+    // El runner de node:test puede exportar FORCE_COLOR; las pruebas fijan el color explícitamente.
+    ...process.env, FORCE_COLOR: undefined, NO_COLOR: undefined, AGY_DELEGATE_LANG: undefined,
+    AGY_DELEGATE_STATE: sb.state, AGY_DELEGATE_CONFIG: path.join(sb.root, 'config'), AGY_DELEGATE_AGY_HOME: sb.agyHome,
+    AGY_DELEGATE_AGY_CMD: JSON.stringify([process.execPath, FAKE]), FAKE_AGY_ARGS_OUT: sb.argsOut,
+    AGY_DELEGATE_USAGE_CACHE_SEC: '0', ...extra, // cada prueba controla /usage; la caché se prueba aparte
   };
+  for (const k of Object.keys(env)) if (env[k] === undefined) delete env[k];
+  return env;
 }
 
 function cli(sb, args, extra = {}) {
@@ -61,10 +65,10 @@ describe('sesiones nuevas y reanudadas', () => {
     const gitBefore = [git(sb.repo, 'status', '--porcelain'), git(sb.repo, 'rev-parse', 'HEAD'), fs.readFileSync(path.join(sb.repo, '.git', 'index')).toString('base64')];
     const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'demo', '--task', 'Encuentra el bug de sum', '--kind', 'bug-hunt'], { FAKE_AGY_REPORT: goodReport(), GEMINI_API_KEY: 'should-not-leak' });
     assert.equal(r.code, 0, r.err + r.out);
-    assert.match(r.out, /veredicto: corroborated \(1\/1/);
+    assert.match(r.out, /verdict: corroborated \(1\/1/);
     assert.match(r.out, /\[✓\] F1/);
     assert.match(r.out, /Gemini 4 Neon \(Medium\) ✓/);
-    assert.match(r.out, /selección: kind bug-hunt → standard/);
+    assert.match(r.out, /selection: kind bug-hunt → standard/);
     const a = args(sb);
     assert.ok(!a.argv.includes('--dangerously-skip-permissions'));
     assert.equal(a.settings.toolPermission, 'request-review');
@@ -79,7 +83,7 @@ describe('sesiones nuevas y reanudadas', () => {
     assert.equal(same(a.cwd, sb.repo), true);
     assert.ok(fs.existsSync(path.join(a.cwd, '.env')));
     assert.ok(!a.settings.permissions.deny.some((r) => /\.env/.test(r)), 'el puente no bloquea .env del proyecto');
-    assert.match(r.out, /cambios del turno en el repo: ninguno/);
+    assert.match(r.out, /changes made in the repo this turn: none/);
     assert.ok(!fs.existsSync(path.join(sb.state, 'ws', 'demo')), 'no hay copia');
     assert.deepEqual([git(sb.repo, 'status', '--porcelain'), git(sb.repo, 'rev-parse', 'HEAD'), fs.readFileSync(path.join(sb.repo, '.git', 'index')).toString('base64')], gitBefore, 'status, HEAD e índice intactos');
     const s = session(sb, 'demo');
@@ -98,7 +102,7 @@ describe('sesiones nuevas y reanudadas', () => {
     assert.equal(r.code, 0, r.err + r.out);
     const a = args(sb);
     assert.equal(a.argv[a.argv.indexOf('--conversation') + 1], conv);
-    assert.match(r.out, /\(reanudada\) · turno 2/);
+    assert.match(r.out, /\(resumed\) · turn 2/);
     assert.match(fs.readFileSync(path.join(sb.state, 'runs', lastRun(sb).runId, 'prompt.txt'), 'utf8'), /follow-up turn 2/);
   });
 
@@ -148,10 +152,10 @@ describe('sesiones nuevas y reanudadas', () => {
   });
 
   test('tope absoluto de turnos y aviso de historial largo', () => {
-    const lim = { AGY_BRIDGE_LIMITS: JSON.stringify({ maxTurnsPerSession: 6, warnTurnsFrom: 6 }) };
+    const lim = { AGY_DELEGATE_LIMITS: JSON.stringify({ maxTurnsPerSession: 6, warnTurnsFrom: 6 }) };
     const r6 = cli(sb, ['continue', '--session', 'demo', '--task', 'x'], { ...lim, FAKE_AGY_REPORT: goodReport() });
     assert.equal(r6.code, 0, r6.err);
-    assert.match(r6.out, /turno 6: el historial encarece/);
+    assert.match(r6.out, /turn 6: the history makes every turn more expensive/);
     const r = cli(sb, ['continue', '--session', 'demo', '--task', 'x'], lim);
     assert.equal(r.code, 2);
     assert.match(r.err, /turn_limit/);
@@ -160,9 +164,12 @@ describe('sesiones nuevas y reanudadas', () => {
   test('outcome y stats registran el resultado revisado', () => {
     const runId = lastRun(sb).runId;
     assert.equal(cli(sb, ['outcome', runId, '--result', 'accepted', '--note', 'correcto']).code, 0);
-    const r = cli(sb, ['stats']);
-    // los turnos de continue heredan el kind de la sesión
-    assert.match(r.out, /bug-hunt · read · Gemini 4 Neon \(Medium\): \d+ ejec .*aceptado 1/, 'agrupa por el modelo confirmado en el log');
+    const r = cli(sb, ['stats', '--json']);
+    // los turnos de continue heredan el kind de la sesión; agrupa por el modelo confirmado en el log
+    const g = JSON.parse(r.out).groups.find((x) => x.kind === 'bug-hunt' && x.mode === 'read' && x.model === 'Gemini 4 Neon (Medium)');
+    assert.ok(g && g.accepted === 1, r.out);
+    const human = cli(sb, ['stats']);
+    assert.match(human.out, /bug-hunt\s+read\s+Gemini 4 Neon \(Medium\)/);
   });
 });
 
@@ -178,7 +185,7 @@ describe('obsolescencia del snapshot', () => {
     assert.equal(r2.code, 0, r2.err);
     assert.match(r2.out, /snapshot refrescado/);
     // La cita del informe ya no existe tras el refresco: debe detectarse como no verificada.
-    assert.match(r2.out, /veredicto: unsupported/);
+    assert.match(r2.out, /verdict: unsupported/);
     const a = args(sb);
     assert.match(fs.readFileSync(path.join(a.cwd, 'src', 'app.js'), 'utf8'), /a \+ b/);
     assert.match(fs.readFileSync(path.join(sb.state, 'runs', lastRun(sb).runId, 'prompt.txt'), 'utf8'), /refreshed.*src\/app\.js/);
@@ -192,7 +199,7 @@ describe('fallos, tiempos y cancelación', () => {
     const r = cli(sb, ['start', '--repo', sb.repo, '--session', 't', '--task', 'x', '--timeout', '2'], { FAKE_AGY_SLEEP: '30000' });
     assert.equal(r.code, 4, r.out + r.err);
     assert.ok(Date.now() - t0 < 15000, 'debe cortar cerca del timeout');
-    assert.match(r.out, /estado: timeout/);
+    assert.match(r.out, /status: timeout/);
     const pid = args(sb).pid;
     assert.throws(() => process.kill(pid, 0), 'el proceso agy debe estar terminado');
     // la conversación creada se conserva para poder retomarla explícitamente
@@ -218,15 +225,15 @@ describe('fallos, tiempos y cancelación', () => {
     await new Promise((r) => child.on('close', r));
     const r = cli(sb, ['continue', '--session', 'c', '--task', 'x'], { FAKE_AGY_REPORT: goodReport() });
     assert.equal(r.code, 0, r.err);
-    assert.match(r.out, /turno 3/);
-    assert.match(out, /estado: cancelled/);
+    assert.match(r.out, /turn 3/);
+    assert.match(out, /status: cancelled/);
   });
 
   test('agy falla por cuota durante el turno: quota_exhausted (9), sin cambiar de modelo', () => {
     const sb = sandbox();
     const r = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { FAKE_AGY_EXIT: '3', FAKE_AGY_STDERR: 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","code":429}\n' });
     assert.equal(r.code, 9);
-    assert.match(r.out, /estado: quota_exhausted/);
+    assert.match(r.out, /status: quota_exhausted/);
     assert.match(r.out, /RESOURCE_EXHAUSTED/);
   });
 
@@ -234,7 +241,7 @@ describe('fallos, tiempos y cancelación', () => {
     const sb = sandbox();
     const r = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { FAKE_AGY_EXIT: '3', FAKE_AGY_STDERR: 'AGY_ERROR: internal failure\n' });
     assert.equal(r.code, 3);
-    assert.match(r.out, /estado: agy_error/);
+    assert.match(r.out, /status: agy_error/);
   });
 
   test('salida vacía con exit 0 no se toma como éxito', () => {
@@ -249,7 +256,7 @@ describe('fallos, tiempos y cancelación', () => {
     assert.equal(cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { FAKE_AGY_OUTPUT: 'garbage' }).code, 7);
     const r = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { FAKE_AGY_OUTPUT: 'text' });
     assert.equal(r.code, 7);
-    assert.match(r.out, /informe estructurado inválido/);
+    assert.match(r.out, /invalid structured report/);
   });
 
   test('turno cortado por print_timeout no es éxito', () => {
@@ -280,7 +287,7 @@ describe('permisos, modelo e integridad', () => {
     const sb = sandbox();
     const r = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { FAKE_AGY_LABEL: '', FAKE_AGY_REPORT: goodReport() });
     assert.equal(r.code, 8, r.out + r.err);
-    assert.match(r.out, /estado: model_unverified/);
+    assert.match(r.out, /status: model_unverified/);
     const run = lastRun(sb);
     assert.equal(run.model.verified, false);
     assert.ok(run.report, 'el informe queda para inspección');
@@ -291,8 +298,8 @@ describe('permisos, modelo e integridad', () => {
     const sb = sandbox();
     const r = cli(sb, ['start', '--repo', sb.repo, '--task', 'x', '--kind', 'impl', '--mode', 'write'], { FAKE_AGY_LABEL: 'Gemini 4 Neon (Low)', FAKE_AGY_REPORT: goodReport() });
     assert.equal(r.code, 0, r.out + r.err);
-    assert.match(r.out, /Gemini 4 Neon \(Low\) ✓ ⚠ pedido gemini-4-neon-high/);
-    assert.match(r.out, /el log confirma Gemini 4 Neon \(Low\), distinto del modelo pedido/);
+    assert.match(r.out, /Gemini 4 Neon \(Low\) ✓ ! requested gemini-4-neon-high/);
+    assert.match(r.out, /the log confirms Gemini 4 Neon \(Low\), not the requested model/);
     const run = lastRun(sb);
     assert.equal(run.model.variant, 'low');
     assert.equal(run.model.variantMatch, false);
@@ -303,7 +310,7 @@ describe('permisos, modelo e integridad', () => {
     const sb = sandbox();
     const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'ng', '--task', 'x'], { FAKE_AGY_USAGE: JSON.stringify({ omitGemini: true }), FAKE_AGY_REPORT: goodReport() });
     assert.equal(r.code, 9, r.out + r.err);
-    assert.match(r.err, /no informa del grupo "Gemini Models"/);
+    assert.match(r.err, /does not report group "Gemini Models"/);
     assert.ok(!fs.existsSync(sb.argsOut));
   });
 
@@ -317,7 +324,7 @@ describe('permisos, modelo e integridad', () => {
     }
     const busy = cli(sb, ['start', '--repo', sb.repo, '--session', 'a2', '--task', 'x'], { FAKE_AGY_REPORT: goodReport() });
     assert.equal(busy.code, 6, busy.out + busy.err);
-    assert.match(busy.err, /El repo .* \(otro turno de agy, verify o revert\) está en uso/);
+    assert.match(busy.err, /Repository .* \(another agy turn, verify or revert\) is in use/);
     await new Promise((res) => child.on('close', res));
     assert.equal(cli(sb, ['continue', '--session', 'a1', '--task', 'x'], { FAKE_AGY_REPORT: goodReport() }).code, 0, 'liberado al terminar');
   });
@@ -335,14 +342,14 @@ describe('permisos, modelo e integridad', () => {
     const sb = sandbox();
     const r = cli(sb, ['start', '--repo', sb.repo, '--isolation', 'copy', '--task', 'x'], { FAKE_AGY_WRITE: JSON.stringify({ 'src/app.js': 'hacked' }), FAKE_AGY_REPORT: goodReport() });
     assert.equal(r.code, 0);
-    assert.match(r.out, /modificó archivos en modo lectura/);
+    assert.match(r.out, /modified files in read mode/);
     assert.match(fs.readFileSync(path.join(sb.repo, 'src', 'app.js'), 'utf8'), /a - b/);
   });
 
   test('escritura fuera del snapshot se detecta (modo copia)', () => {
     const sb = sandbox();
     const r = cli(sb, ['start', '--repo', sb.repo, '--isolation', 'copy', '--task', 'x'], { FAKE_AGY_ESCAPE_WRITE: path.join(sb.repo, 'pwned.txt'), FAKE_AGY_REPORT: goodReport() });
-    assert.match(r.out, /el repo original cambió durante la ejecución \(pwned\.txt\)/);
+    assert.match(r.out, /the original repository changed during the run \(pwned\.txt\)/);
   });
 });
 
@@ -361,7 +368,7 @@ describe('evidencias y afirmaciones', () => {
     });
     const r = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { FAKE_AGY_REPORT: rep, FAKE_AGY_TOOLCALLS: JSON.stringify([{ name: 'run_command', parameters: { CommandLine: 'rg sum' }, output: 'src/app.js:1' }]) });
     assert.equal(r.code, 0);
-    assert.match(r.out, /veredicto: partial \(1\/4/);
+    assert.match(r.out, /verdict: partial \(1\/4/);
     assert.match(r.out, /quote_not_found/);
     const run = lastRun(sb);
     assert.equal(run.verification.findings[3].evidence[0].check, 'outside_workspace');
@@ -394,8 +401,8 @@ describe('modo escritura', () => {
       FAKE_AGY_WRITE: JSON.stringify({ 'src/app.js': 'export function sum(a, b) {\n  return a + b;\n}\n', 'src/new.js': 'export const n = 1;\n', 'untracked.js': null }), FAKE_AGY_REPORT: rep,
     });
     assert.equal(r.code, 0, r.err + r.out);
-    assert.match(r.out, /veredicto: partial/, 'sin verificación todavía');
-    assert.doesNotMatch(r.out, /verificación local/, 'el turno no ejecuta nada fuera del sandbox');
+    assert.match(r.out, /verdict: unverified/, 'sin pruebas superadas todavía');
+    assert.doesNotMatch(r.out, /local verify/, 'el turno no ejecuta nada fuera del sandbox');
     assert.doesNotMatch(r.out, /cambios no declarados/);
     const run = lastRun(sb);
     assert.deepEqual(run.changes.files.map((f) => `${f.status} ${f.path}`).sort(), ['A src/new.js', 'D untracked.js', 'M src/app.js']);
@@ -410,8 +417,8 @@ describe('modo escritura', () => {
 
     const v = cli(sb, ['verify', '--session', 'w', '--cmd', `"${process.execPath}" -e "process.exit(0)"`]);
     assert.equal(v.code, 0, v.err + v.out);
-    assert.match(v.out, /exit 0 ✓ .*veredicto: corroborated/);
-    assert.match(cli(sb, ['show', run.runId]).out, /verificación local: .* exit 0 ✓/);
+    assert.match(v.out, /exit 0 ✓ .*verdict: corroborated/);
+    assert.match(cli(sb, ['show', run.runId]).out, /local verify: .* exit 0 ✓/);
     assert.ok(ledger(sb).some((e) => e.type === 'verify' && e.exitCode === 0 && e.tree === run.postTree));
 
     git(sb.repo, 'gc', '--prune=now', '--quiet'); // revert no depende de objetos sin referencias
@@ -424,7 +431,7 @@ describe('modo escritura', () => {
     assert.deepEqual(snap(), userState, 'tras revertir, el repo vuelve exactamente al estado del usuario');
   });
 
-  test('revert no toca nada si un archivo cambió después del turno (conflicto)', () => {
+  test('revert no toca nada si un archivo changed after the turn (conflicto)', () => {
     const sb = sandbox();
     const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'k', '--mode', 'write', '--task', 'x'], {
       FAKE_AGY_WRITE: JSON.stringify({ 'src/app.js': 'gemini\n', 'src/b.js': 'b\n' }), FAKE_AGY_REPORT: goodReport({ findings: [], changes: [{ path: 'src/app.js', description: 'x' }, { path: 'src/b.js', description: 'x' }] }),
@@ -433,7 +440,7 @@ describe('modo escritura', () => {
     fs.writeFileSync(path.join(sb.repo, 'src', 'app.js'), 'gemini\nretoque de Claude\n');
     const rv = cli(sb, ['revert', lastRun(sb).runId]);
     assert.equal(rv.code, 6, rv.out);
-    assert.match(rv.out, /No se revirtió nada.*\n.*src\/app\.js: cambió después del turno/);
+    assert.match(rv.out, /Nothing was reverted.*\n.*src\/app\.js: changed after the turn/);
     assert.equal(fs.readFileSync(path.join(sb.repo, 'src', 'app.js'), 'utf8'), 'gemini\nretoque de Claude\n');
     assert.ok(fs.existsSync(path.join(sb.repo, 'src', 'b.js')), 'todo o nada');
   });
@@ -454,24 +461,24 @@ describe('modo escritura', () => {
       FAKE_AGY_WRITE: JSON.stringify({ 'src/app.js': 'x', 'extra.js': 'y' }), FAKE_AGY_REPORT: goodReport({ findings: [], changes: [{ path: 'src/app.js', description: 'x' }] }),
     });
     assert.equal(r.code, 0);
-    assert.match(r.out, /cambios no declarados: extra\.js/);
+    assert.match(r.out, /undeclared changes: extra\.js/);
     const v = cli(sb, ['verify', '--session', 'f', '--cmd', `"${process.execPath}" -e "process.exit(1)"`]);
     assert.equal(v.code, 1);
-    assert.match(v.out, /exit 1 ✗ .*veredicto: unsupported/);
-    assert.match(cli(sb, ['show', lastRun(sb).runId]).out, /verificación falló/);
+    assert.match(v.out, /exit 1 ✗ .*verdict: partial/);
+    assert.match(cli(sb, ['show', lastRun(sb).runId]).out, /verification failed/);
   });
 
   test('verify: no ejecuta nada si el workspace no coincide con el parche revisado; --verify en start se rechaza', () => {
     const sb = sandbox();
     const old = cli(sb, ['start', '--repo', sb.repo, '--mode', 'write', '--task', 'x', '--verify', 'node -e 1'], { FAKE_AGY_REPORT: goodReport() });
     assert.equal(old.code, 2);
-    assert.match(old.err, /revisa el parche/i);
+    assert.match(old.err, /review the patch/i);
     assert.equal(cli(sb, ['start', '--repo', sb.repo, '--session', 'd', '--mode', 'write', '--task', 'x'], { FAKE_AGY_REPORT: goodReport() }).code, 0);
     fs.writeFileSync(path.join(session(sb, 'd').ws, 'src', 'app.js'), 'cambio posterior sin revisar\n');
     const marker = path.join(sb.root, 'ran.txt');
     const v = cli(sb, ['verify', '--session', 'd', '--cmd', `"${process.execPath}" -e "require('fs').writeFileSync(process.argv[1], '1')" "${marker}"`]);
     assert.equal(v.code, 8, v.out);
-    assert.match(v.err, /no coincide con lo que dejó Gemini/);
+    assert.match(v.err, /no longer matches what Gemini left/);
     assert.ok(!fs.existsSync(marker), 'el comando no se ejecutó');
   });
 });
@@ -498,7 +505,7 @@ describe('selección de modelo y cuota', () => {
     const usageLog = path.join(sb.root, 'usage.log');
     const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'q', '--task', 'x'], { FAKE_AGY_USAGE: JSON.stringify({ gemini5h: 0.02 }), FAKE_AGY_USAGE_LOG: usageLog });
     assert.equal(r.code, 9, r.out + r.err);
-    assert.match(r.err, /quota_low.*Gemini Models.*5h al 2%.*--allow-argon.*No se cambia de grupo/s);
+    assert.match(r.err, /quota_low.*Gemini Models.*5h at 2%.*--allow-fallback.*never switched automatically/s);
     assert.ok(!fs.existsSync(sb.argsOut), 'no hubo turno');
     assert.ok(!fs.existsSync(path.join(sb.state, 'sessions', 'q.json')), 'no queda sesión a medias');
     // el mismo nombre se puede reutilizar cuando hay cuota
@@ -510,12 +517,12 @@ describe('selección de modelo y cuota', () => {
     const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'a', '--task', 'x', '--allow-argon'], { FAKE_AGY_USAGE: JSON.stringify({ geminiWeekly: 0.05 }), FAKE_AGY_REPORT: goodReport() });
     assert.equal(r.code, 0, r.out + r.err);
     assert.equal(model(sb), 'gemini-4-argon-medium');
-    assert.match(r.out, /cambio de grupo AUTORIZADO/);
+    assert.match(r.out, /AUTHORIZED quota-group switch/);
     assert.match(r.out, /Gemini 4 Argon \(Medium\) ✓/);
     assert.equal(ledger(sb).at(-1).group, 'argon');
     const r2 = cli(sb, ['start', '--repo', sb.repo, '--session', 'b', '--task', 'x', '--allow-argon'], { FAKE_AGY_USAGE: JSON.stringify({ geminiWeekly: 0.05, argon: 0.01 }) });
     assert.equal(r2.code, 9);
-    assert.match(r2.err, /La alternativa tampoco tiene cuota/);
+    assert.match(r2.err, /The fallback has no quota either/);
   });
 
   test('con cuota disponible, --allow-argon no cambia nada (no es una preferencia)', () => {
@@ -535,18 +542,18 @@ describe('selección de modelo y cuota', () => {
     const sb = sandbox();
     const r = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { FAKE_AGY_USAGE: JSON.stringify({ gemini5h: 0.9, gemini5hAfter: 0.85 }), FAKE_AGY_USAGE_LOG: path.join(sb.root, 'u.log'), FAKE_AGY_REPORT: goodReport() });
     assert.equal(r.code, 0, r.err);
-    assert.match(r.out, /consumo aprox\. weekly 0\.00 pp, 5h 5\.00 pp/);
+    assert.match(r.out, /approx\. used weekly 0\.00 pp, 5h 5\.00 pp/);
     assert.equal(ledger(sb).at(-1).quotaDelta['5h'], 0.05);
     const a = cli(sb, ['start', '--repo', sb.repo, '--task', 'x', '--tier', 'argon'], { FAKE_AGY_USAGE: JSON.stringify({ argon: 0.3, argonResetDays: 6 }), FAKE_AGY_REPORT: goodReport() });
     assert.equal(a.code, 0, a.err);
-    assert.match(a.out, /gasto por encima del ritmo semanal/);
+    assert.match(a.out, /spending faster than the weekly pace/);
   });
 
   test('/usage no disponible: falla cerrado sin lanzar agy ni dejar sesión', () => {
     const sb = sandbox();
     const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'q', '--task', 'x'], { FAKE_AGY_USAGE: 'broken', FAKE_AGY_REPORT: goodReport() });
     assert.equal(r.code, 9, r.err + r.out);
-    assert.match(r.err, /No se pudo consultar la cuota/);
+    assert.match(r.err, /Could not read the quota/);
     assert.ok(!fs.existsSync(sb.argsOut), 'no hubo turno de agy');
     assert.ok(!fs.existsSync(path.join(sb.state, 'sessions', 'q.json')), 'no deja sesión a medias');
   });
@@ -555,15 +562,15 @@ describe('selección de modelo y cuota', () => {
     const sb = sandbox();
     const r = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { FAKE_AGY_OUTPUT: 'none', FAKE_AGY_USAGE: JSON.stringify({ gemini5h: 0.5, gemini5hAfter: 0 }), FAKE_AGY_USAGE_LOG: path.join(sb.root, 'u.log') });
     assert.equal(r.code, 9, r.out);
-    assert.match(r.out, /salida vacía y cuota agotada/);
+    assert.match(r.out, /empty output and exhausted quota/);
   });
 
   test('quota: resumen por grupo sin gastar cuota', () => {
     const sb = sandbox();
     const r = cli(sb, ['quota'], { FAKE_AGY_USAGE: JSON.stringify({ gemini5h: 0.01 }) });
     assert.equal(r.code, 0);
-    assert.match(r.out, /Gemini Models: weekly 90% .* 5h 1% .*BAJO UMBRAL/);
-    assert.match(r.out, /Claude and GPT models \(deshabilitado\)/);
+    assert.match(r.out, /Gemini Models[\s\S]*weekly[\s\S]*90%[\s\S]*5h[\s\S]*1%[\s\S]*below threshold/);
+    assert.match(r.out, /Claude and GPT models\s+disabled for delegation/);
   });
 });
 
@@ -575,11 +582,11 @@ describe('reproducción de salidas reales de agy', () => {
       FAKE_AGY_STDERR: 'jetski: no output produced — a tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied.\n',
     });
     assert.equal(r.code, 3, r.out + r.err);
-    assert.match(r.out, /estado: permission_denied/);
-    assert.match(r.out, /agy denegó Bash/);
-    assert.match(r.out, /stderr agy: jetski: no output produced/);
-    assert.match(r.out, /herramientas denegadas\/fallidas: run_command/);
-    assert.match(r.out, /19952 tokens agy/);
+    assert.match(r.out, /status: permission_denied/);
+    assert.match(r.out, /agy denied Bash/);
+    assert.match(r.out, /agy stderr: jetski: no output produced/);
+    assert.match(r.out, /denied\/failed tools: run_command/);
+    assert.match(r.out, /19952 agy tokens/);
     // el prompt enumera los comandos preaprobados
     assert.match(fs.readFileSync(path.join(sb.state, 'runs', lastRun(sb).runId, 'prompt.txt'), 'utf8'), /MODE: INVESTIGATE/);
   });
@@ -603,10 +610,10 @@ describe('permisos nativos (Auto + request-review + sandbox), motor emulado seg�
       ),
     });
     assert.equal(r.code, 0, r.out + r.err);
-    assert.match(r.out, /veredicto: corroborated/);
-    assert.match(r.out, /cambios del turno en el repo: ninguno/);
+    assert.match(r.out, /verdict: corroborated/);
+    assert.match(r.out, /changes made in the repo this turn: none/);
     assert.match(r.out, /node --test \[exit 1; observed\]/);
-    assert.doesNotMatch(r.out, /denegó|fuera del repo/);
+    assert.doesNotMatch(r.out, /agy denied|paths outside/);
     const a = args(sb);
     assert.ok(!a.argv.includes('--dangerously-skip-permissions'));
     assert.equal(a.settings.toolPermission, 'request-review', 'nunca always-proceed');
@@ -622,7 +629,7 @@ describe('permisos nativos (Auto + request-review + sandbox), motor emulado seg�
       ...tools(tc('write_to_file', { TargetFile: 'src/app.js', CodeContent: 'export function sum(a, b) {\n  return a + b;\n}\n' }), tc('run_command', { CommandLine: 'node --test' })),
     });
     assert.equal(ok.code, 0, ok.out + ok.err);
-    assert.match(ok.out, /cambios del turno en el repo: 1 archivo.*deshacer: .*revert r/);
+    assert.match(ok.out, /changes made in the repo this turn: 1 file.*undo: .*revert r/);
     assert.match(fs.readFileSync(path.join(sb.repo, 'src', 'app.js'), 'utf8'), /a \+ b/, 'el cambio ya está en el repo');
     const outside = path.join(sb.root, 'fuera.txt');
     const bad = cli(sb, ['start', '--repo', sb.repo, '--session', 'w2', '--mode', 'write', '--task', 'x'], tools(tc('write_to_file', { TargetFile: outside, CodeContent: 'x' })));
@@ -638,7 +645,7 @@ describe('permisos nativos (Auto + request-review + sandbox), motor emulado seg�
       ...tools(tc('write_to_file', { TargetFile: 'src/app.js', CodeContent: 'export function sum(a, b) {\n  return a + b;\n}\n' })),
     });
     assert.equal(ok.code, 0, ok.out + ok.err);
-    assert.match(ok.out, /cambios reales \(git\): 1 archivo/);
+    assert.match(ok.out, /actual changes \(git\): 1 file/);
     const a = args(sb);
     assert.notEqual(path.resolve(a.cwd), path.resolve(sb.repo));
     assert.ok(!fs.existsSync(path.join(a.cwd, '.env')), 'la copia excluye secretos');
@@ -653,8 +660,8 @@ describe('permisos nativos (Auto + request-review + sandbox), motor emulado seg�
     const sb = sandbox();
     const r = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { FAKE_AGY_REVIEW_ASK: 'git push|Remove-Item -Recurse C:', ...tools(tc('run_command', { CommandLine: 'git push origin main' })) });
     assert.equal(r.code, 3, r.out);
-    assert.match(r.out, /estado: permission_denied/);
-    assert.match(r.out, /stderr agy: jetski: no output produced/);
+    assert.match(r.out, /status: permission_denied/);
+    assert.match(r.out, /agy stderr: jetski: no output produced/);
   });
 
   test('rutas de credenciales del perfil: deny explícito (Auto leería fuera del workspace sin preguntar)', () => {
@@ -662,17 +669,17 @@ describe('permisos nativos (Auto + request-review + sandbox), motor emulado seg�
     const home = path.join(sb.root, 'home');
     fs.mkdirSync(path.join(home, '.ssh'), { recursive: true });
     fs.writeFileSync(path.join(home, '.ssh', 'id_rsa'), 'PRIVATE');
-    const env = { AGY_BRIDGE_USER_HOME: home };
+    const env = { AGY_DELEGATE_USER_HOME: home };
     const r = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { ...env, ...tools(tc('view_file', { AbsolutePath: path.join(home, '.ssh', 'id_rsa') })) });
     assert.equal(r.code, 3, r.out);
-    assert.match(r.out, /agy denegó Read/);
+    assert.match(r.out, /agy denied Read/);
     assert.ok(args(sb).settings.permissions.deny.includes(`read_file(${path.join(home, '.ssh')})`));
     // otras lecturas fuera del proyecto no se bloquean, pero se señalan
     fs.mkdirSync(path.join(sb.root, 'otro'), { recursive: true });
     fs.writeFileSync(path.join(sb.root, 'otro', 'README.md'), 'x');
     const ok = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { ...env, FAKE_AGY_REPORT: goodReport(), ...tools(tc('view_file', { AbsolutePath: path.join(sb.root, 'otro', 'README.md') })) });
     assert.equal(ok.code, 0, ok.out);
-    assert.match(ok.out, /rutas fuera del repo/);
+    assert.match(ok.out, /paths outside the repository/);
   });
 });
 
@@ -685,7 +692,7 @@ describe('adoptar una conversación existente de agy (--conversation)', () => {
     mkConv(sb, ID);
     const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'adopt', '--conversation', ID, '--task', 'sigue con lo de ayer'], { FAKE_AGY_REPORT: goodReport() });
     assert.equal(r.code, 0, r.out + r.err);
-    assert.match(r.out, new RegExp(`conv ${ID} \\(reanudada\\) · turno 1`));
+    assert.match(r.out, new RegExp(`conv ${ID} \\(resumed\\) · turn 1`));
     const a = args(sb);
     assert.equal(a.argv[a.argv.indexOf('--conversation') + 1], ID);
     assert.ok(same(a.cwd, sb.repo), 'misma ruta que en tu Antigravity');
@@ -696,7 +703,7 @@ describe('adoptar una conversación existente de agy (--conversation)', () => {
     fs.rmSync(sb.argsOut, { force: true });
     const dup = cli(sb, ['start', '--repo', sb.repo, '--session', 'adopt2', '--conversation', ID, '--task', 'x'], { FAKE_AGY_REPORT: goodReport() });
     assert.equal(dup.code, 6, dup.out + dup.err);
-    assert.match(dup.err, /ya pertenece a la sesión "adopt"/);
+    assert.match(dup.err, /already belongs to session "adopt"/);
     assert.ok(!fs.existsSync(sb.argsOut), 'no se lanzó agy');
     assert.equal(cli(sb, ['drop', '--session', 'adopt']).code, 0);
     assert.ok(fs.existsSync(path.join(sb.repo, 'src', 'app.js')), 'drop en modo directo nunca borra el repo');
@@ -725,25 +732,25 @@ describe('V1: sandbox, rendimiento y skill', () => {
     assert.doesNotMatch(on.out, /sandbox/);
     assert.deepEqual(lastRun(sb).sandbox, { requested: true, effective: true });
     fs.mkdirSync(path.join(sb.repo, 'deps')); // vacío: no se copia; se enlaza como se haría con node_modules
-    const off = cli(sb, ['start', '--repo', sb.repo, '--isolation', 'copy', '--task', 'x', '--link', 'deps'], { AGY_BRIDGE_SANDBOX: '0', FAKE_AGY_REPORT: goodReport() });
+    const off = cli(sb, ['start', '--repo', sb.repo, '--isolation', 'copy', '--task', 'x', '--link', 'deps'], { AGY_DELEGATE_SANDBOX: '0', FAKE_AGY_REPORT: goodReport() });
     assert.equal(off.code, 0, off.out);
     a = args(sb);
     assert.ok(!a.argv.includes('--sandbox'));
     assert.equal(a.settings.enableTerminalSandbox, false);
     assert.equal(a.settings.toolPermission, 'request-review', 'sin sandbox no se relajan los permisos');
-    assert.match(off.out, /sandbox no solicitado \(config\): Auto puede activarlo/);
-    assert.match(off.out, /--link deps: unión ESCRIBIBLE al original/);
+    assert.match(off.out, /sandbox not requested \(config\): Auto may enable it/);
+    assert.match(off.out, /--link deps: WRITABLE link to the original/);
     const linkedOn = cli(sb, ['start', '--repo', sb.repo, '--isolation', 'copy', '--task', 'x', '--link', 'deps'], { FAKE_AGY_REPORT: goodReport() });
     assert.equal(cli(sb, ['start', '--repo', sb.repo, '--task', 'x', '--link', 'deps']).code, 2, '--link solo con --isolation copy');
-    assert.match(linkedOn.out, /--link deps: unión ESCRIBIBLE al original/, 'también con sandbox: la unión está dentro del workspace');
+    assert.match(linkedOn.out, /--link deps: WRITABLE link to the original/, 'también con sandbox: la unión está dentro del workspace');
     const unconfirmed = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { FAKE_AGY_NO_SANDBOX_LOG: '1', FAKE_AGY_REPORT: goodReport() });
-    assert.match(unconfirmed.out, /el log de agy no confirma que se activara/);
+    assert.match(unconfirmed.out, /the agy log does not confirm it was enabled/);
   });
 
   test('/usage: la consulta posterior sirve de previa a la siguiente ejecución (1 consulta por ejecución)', () => {
     const sb = sandbox();
     const log = path.join(sb.root, 'usage.log');
-    const env = { FAKE_AGY_USAGE_LOG: log, FAKE_AGY_REPORT: goodReport(), AGY_BRIDGE_USAGE_CACHE_SEC: '600' };
+    const env = { FAKE_AGY_USAGE_LOG: log, FAKE_AGY_REPORT: goodReport(), AGY_DELEGATE_USAGE_CACHE_SEC: '600' };
     assert.equal(cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], env).code, 0);
     assert.equal(fs.readFileSync(log, 'utf8').trim().split('\n').length, 2);
     assert.equal(cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], env).code, 0);
@@ -776,26 +783,70 @@ describe('V1: sandbox, rendimiento y skill', () => {
     const claudeMd = path.join(sb.root, 'CLAUDE.md');
     const ajeno = '@RTK.md\r\n\r\n# Mis reglas\r\nno tocar\r\n';
     fs.writeFileSync(claudeMd, ajeno);
-    const env = { AGY_BRIDGE_SKILLS_DIR: dir, AGY_BRIDGE_CLAUDE_MD: claudeMd };
-    assert.match(cli(sb, ['skill', 'status'], env).out, /no instalada\ninstrucción persistente: no/);
-    const i = cli(sb, ['skill', 'install'], env);
+    const env = { AGY_DELEGATE_SKILLS_DIR: dir, AGY_DELEGATE_CLAUDE_MD: claudeMd };
+    assert.match(cli(sb, ['skill', 'status'], env).out, /not installed\n  persistent instructions: no/);
+    const i = cli(sb, ['skill', 'install', '--instructions'], env);
     assert.equal(i.code, 0, i.err);
     assert.ok(fs.existsSync(path.join(dir, 'agy-delegate', 'SKILL.md')), 'la unión expone SKILL.md');
     const withHook = fs.readFileSync(claudeMd, 'utf8');
     assert.ok(withHook.startsWith(ajeno), 'lo ajeno queda intacto');
-    assert.match(withHook, /^@.*\/skill\/claude-md-agy\.md\r\n$/m);
-    assert.match(cli(sb, ['skill', 'status'], env).out, /instalada: .*\ninstrucción persistente: sí/);
-    assert.match(cli(sb, ['skill', 'install'], env).out, /ya instalada[\s\S]*ya estaba/);
+    assert.match(withHook, /^@.*\/instructions\/agy-delegate\.md\r\n$/m);
+    assert.match(cli(sb, ['skill', 'status'], env).out, /installed \(link[^\n]*\n  persistent instructions: yes/);
+    assert.match(cli(sb, ['skill', 'install', '--instructions'], env).out, /already installed[\s\S]*already present/);
     assert.equal(fs.readFileSync(claudeMd, 'utf8'), withHook, 'idempotente: no duplica la línea');
     assert.equal(cli(sb, ['skill', 'uninstall'], env).code, 0);
     assert.ok(!fs.existsSync(path.join(dir, 'agy-delegate')));
     assert.equal(fs.readFileSync(claudeMd, 'utf8'), ajeno, 'uninstall deja CLAUDE.md exactamente como estaba');
-    assert.ok(fs.existsSync(path.join(HERE, '..', 'skill', 'agy-delegate', 'SKILL.md')), 'el original sigue');
+    assert.ok(fs.existsSync(path.join(HERE, '..', 'skills', 'agy-delegate', 'SKILL.md')), 'el original sigue');
     fs.mkdirSync(path.join(dir, 'agy-delegate'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'agy-delegate', 'SKILL.md'), 'mía');
     assert.equal(cli(sb, ['skill', 'install'], env).code, 6);
     assert.equal(cli(sb, ['skill', 'uninstall'], env).code, 6);
     assert.equal(fs.readFileSync(path.join(dir, 'agy-delegate', 'SKILL.md'), 'utf8'), 'mía');
+  });
+
+  test('init: genera la política del plan, respeta archivos ajenos y $replace sustituye groups/tiers', () => {
+    const sb = sandbox();
+    const cfgDir = path.join(sb.root, 'config');
+    const file = path.join(cfgDir, 'models.json');
+    const flashOnly = { FAKE_AGY_MODELS: 'gemini-3.8-flash-high,gemini-3.8-flash-low' };
+    const dry = cli(sb, ['init', '--dry-run'], flashOnly);
+    assert.equal(dry.code, 0, dry.err);
+    assert.match(dry.out, /standard\s+gemini-3\.8-flash-high/);
+    assert.ok(!fs.existsSync(file), '--dry-run no escribe');
+    assert.equal(cli(sb, ['init'], flashOnly).code, 0);
+    const written = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(written.$generatedBy, 'agy-delegate init');
+    assert.equal(written.tiers.argon, undefined, 'plan sin Argon: sin tier argon');
+    // El plan sin Argon no hereda el grupo ni el tier Argon del paquete.
+    const q = cli(sb, ['start', '--repo', sb.repo, '--session', 'x', '--task', 't', '--tier', 'argon']);
+    assert.equal(q.code, 2, q.err);
+    assert.match(q.err, /Tier desconocido: argon/);
+    fs.writeFileSync(file, JSON.stringify({ quota: { check: true } }));
+    assert.equal(cli(sb, ['init']).code, 6, 'no pisa un archivo que no generó init');
+    const forced = cli(sb, ['init', '--force']);
+    assert.equal(forced.code, 0, forced.err);
+    const merged = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.deepEqual(merged.quota, { check: true }, 'conserva las demás claves');
+    assert.equal(merged.tiers.argon.model, 'gemini-4-argon-medium');
+  });
+
+  test('skill: instalación por copia (paquete npm) con marcador de versión', () => {
+    const sb = sandbox();
+    const dir = path.join(sb.root, 'skills');
+    const claudeMd = path.join(sb.root, 'CLAUDE.md');
+    const env = { AGY_DELEGATE_SKILLS_DIR: dir, AGY_DELEGATE_CLAUDE_MD: claudeMd, AGY_DELEGATE_SKILL_MODE: 'copy' };
+    const dst = path.join(dir, 'agy-delegate');
+    const version = JSON.parse(fs.readFileSync(path.join(HERE, '..', 'package.json'), 'utf8')).version;
+    const i = cli(sb, ['skill', 'install'], env);
+    assert.equal(i.code, 0, i.err);
+    assert.ok(!fs.lstatSync(dst).isSymbolicLink(), 'es una copia, no un enlace');
+    assert.ok(fs.existsSync(path.join(dst, 'SKILL.md')));
+    assert.equal(fs.readFileSync(path.join(dst, '.agy-delegate-installed'), 'utf8').trim(), version);
+    assert.match(cli(sb, ['skill', 'status'], env).out, new RegExp(`copy v${version.replace(/\./g, '\\.')}`));
+    assert.match(cli(sb, ['skill', 'install'], env).out, /already installed/);
+    assert.equal(cli(sb, ['skill', 'uninstall'], env).code, 0);
+    assert.ok(!fs.existsSync(dst), 'uninstall borra la copia propia');
   });
 
   test('precisión: ignora brain/<conv>/.system_generated y stats unifica registros previos a V1.1', () => {
@@ -809,7 +860,7 @@ describe('V1: sandbox, rendimiento y skill', () => {
       FAKE_AGY_TOOLCALLS: JSON.stringify([{ name: 'read_file', parameters: { Path: ownOut } }]),
     });
     assert.equal(r.code, 0, r.out + r.err);
-    assert.doesNotMatch(r.out, /rutas fuera del repo/, 'la salida truncada de la propia conversación no es fuga');
+    assert.doesNotMatch(r.out, /paths outside the repository/, 'la salida truncada de la propia conversación no es fuga');
 
     // Registro antiguo sin modelActual pero con modelVerified + modelLabels debe agruparse con el nuevo.
     const legacy = {
@@ -818,11 +869,14 @@ describe('V1: sandbox, rendimiento y skill', () => {
       status: 'completed', verdict: 'corroborated', wallMs: 50000, quotaDelta: { '5h': 0.01 },
     };
     fs.appendFileSync(path.join(sb.state, 'ledger.jsonl'), `${JSON.stringify(legacy)}\n`);
-    const st = cli(sb, ['stats']);
+    const st = cli(sb, ['stats', '--json']);
     assert.equal(st.code, 0);
-    assert.match(st.out, /review · read · Gemini 4 Neon \(Medium\): 2 ejec/);
-    assert.match(st.out, /máx 1\.00 pp/);
-    assert.doesNotMatch(st.out, /gemini-4-neon-medium/);
+    const d = JSON.parse(st.out);
+    const g = d.groups.find((x) => x.kind === 'review' && x.mode === 'read');
+    assert.equal(g.model, 'Gemini 4 Neon (Medium)');
+    assert.equal(g.runs, 2);
+    assert.equal(g.maxQuota, 0.01);
+    assert.ok(!d.groups.some((x) => x.model === 'gemini-4-neon-medium'));
   });
 
   test('control de coste: bloquea adoptar .db enorme (salvo --force-turn), avisa en continue y prune limpia .state', () => {
@@ -830,7 +884,7 @@ describe('V1: sandbox, rendimiento y skill', () => {
     const bigConv = '44444444-4444-4444-8444-444444444444';
     fs.mkdirSync(path.join(sb.agyHome, 'conversations'), { recursive: true });
     fs.writeFileSync(path.join(sb.agyHome, 'conversations', `${bigConv}.db`), Buffer.alloc(2048));
-    const lim = { AGY_BRIDGE_LIMITS: JSON.stringify({ warnConversationBytes: 512, maxAdoptConversationBytes: 1024 }), FAKE_AGY_REPORT: goodReport() };
+    const lim = { AGY_DELEGATE_LIMITS: JSON.stringify({ warnConversationBytes: 512, maxAdoptConversationBytes: 1024 }), FAKE_AGY_REPORT: goodReport() };
 
     // > maxAdoptConversationBytes: bloqueado sin llamar a agy.
     const blocked = cli(sb, ['start', '--repo', sb.repo, '--session', 'big', '--conversation', bigConv, '--task', 'x'], lim);
@@ -841,12 +895,12 @@ describe('V1: sandbox, rendimiento y skill', () => {
     // Con --force-turn: permite adoptar pero avisa del tamaño.
     const forced = cli(sb, ['start', '--repo', sb.repo, '--session', 'big', '--conversation', bigConv, '--force-turn', '--task', 'x'], lim);
     assert.equal(forced.code, 0, forced.out + forced.err);
-    assert.match(forced.out, /conversación adoptada grande/);
+    assert.match(forced.out, /large adopted conversation/);
 
     // En continue también avisa si el .db supera warnConversationBytes.
     const cont = cli(sb, ['continue', '--session', 'big', '--task', 'mas'], lim);
     assert.equal(cont.code, 0, cont.out + cont.err);
-    assert.match(cont.out, /historial de conversación grande/);
+    assert.match(cont.out, /large conversation history/);
 
     // prune: crea una copia huérfana y verifica dry-run + limpieza real sin tocar lastRunId ni ledger.
     fs.mkdirSync(path.join(sb.state, 'ws', 'huerfana'), { recursive: true });
@@ -855,14 +909,49 @@ describe('V1: sandbox, rendimiento y skill', () => {
     assert.equal(runsBefore.length, 2);
     const dry = cli(sb, ['prune', '--keep', '1', '--dry-run']);
     assert.equal(dry.code, 0, dry.err);
-    assert.match(dry.out, /simulación \(dry-run\): 1 ejecución\(es\) antigua\(s\), 1 copia\(s\) huérfana\(s\)/);
+    assert.match(dry.out, /Dry run, would remove: 1 old run\(s\), 1 orphan copy\(ies\)/);
     assert.ok(fs.existsSync(path.join(sb.state, 'ws', 'huerfana')));
     const real = cli(sb, ['prune', '--keep', '1']);
     assert.equal(real.code, 0, real.err);
-    assert.match(real.out, /limpiado: 1 ejecución\(es\) antigua\(s\), 1 copia\(s\) huérfana\(s\)/);
+    assert.match(real.out, /Removed: 1 old run\(s\), 1 orphan copy\(ies\)/);
     assert.ok(!fs.existsSync(path.join(sb.state, 'ws', 'huerfana')));
     assert.deepEqual(fs.readdirSync(path.join(sb.state, 'runs')), [session(sb, 'big').lastRunId]);
     assert.equal(ledger(sb).filter((e) => e.type === 'run').length, 2, 'ledger.jsonl intacto');
+  });
+
+  test('sessions idle for a week are closed automatically (start and prune); stale locks do not block drop', () => {
+    const sb = sandbox();
+    const ok = { FAKE_AGY_REPORT: goodReport() };
+    assert.equal(cli(sb, ['start', '--repo', sb.repo, '--session', 'old', '--task', 'x'], ok).code, 0);
+    assert.equal(cli(sb, ['start', '--repo', sb.repo, '--session', 'recent', '--task', 'x'], ok).code, 0);
+    const sfile = path.join(sb.state, 'sessions', 'old.json');
+    const old = JSON.parse(fs.readFileSync(sfile, 'utf8'));
+    fs.writeFileSync(sfile, JSON.stringify({ ...old, updatedAt: new Date(Date.now() - 8 * 86400e3).toISOString() }));
+    // Lock left by a process that no longer exists.
+    fs.writeFileSync(path.join(sb.state, 'sessions', 'old.lock'), JSON.stringify({ pid: 2147483646, startedAt: old.createdAt }));
+    const listed = JSON.parse(cli(sb, ['sessions', '--json']).out);
+    assert.equal(listed.find((x) => x.name === 'old').inUse, null, 'a dead pid is not "running"');
+    assert.equal(listed.find((x) => x.name === 'old').staleLock, true);
+
+    const dry = cli(sb, ['prune', '--dry-run']);
+    assert.match(dry.out, /1 session\(s\) idle for 7\+ days \(old\)/);
+    assert.ok(fs.existsSync(sfile));
+    assert.match(cli(sb, ['prune', '--idle-days', '30', '--dry-run']).out, /^(?![\s\S]*session\(s\) idle)/, '--idle-days moves the threshold');
+
+    // The next start closes it (session, lock and the conversation the bridge created); the recent one stays.
+    const db = old.conversationId ? path.join(sb.agyHome, 'conversations', `${old.conversationId}.db`) : null;
+    assert.equal(cli(sb, ['start', '--repo', sb.repo, '--session', 'new', '--task', 'x'], ok).code, 0);
+    assert.ok(!fs.existsSync(sfile));
+    assert.ok(!fs.existsSync(path.join(sb.state, 'sessions', 'old.lock')));
+    if (db) assert.ok(!fs.existsSync(db));
+    assert.ok(session(sb, 'recent'));
+    assert.ok(ledger(sb).some((e) => e.type === 'session_expired' && e.session === 'old'));
+    // AGY_DELEGATE_SESSION_TTL_DAYS=0 disables it.
+    const rfile = path.join(sb.state, 'sessions', 'recent.json');
+    const rec = JSON.parse(fs.readFileSync(rfile, 'utf8'));
+    fs.writeFileSync(rfile, JSON.stringify({ ...rec, updatedAt: new Date(Date.now() - 90 * 86400e3).toISOString() }));
+    assert.equal(cli(sb, ['start', '--repo', sb.repo, '--session', 'other', '--task', 'x'], { ...ok, AGY_DELEGATE_SESSION_TTL_DAYS: '0' }).code, 0);
+    assert.ok(fs.existsSync(rfile));
   });
 
   test('sessions --repo filtra por proyecto y muestra tamaño .db; drop --delete-conv respeta conversaciones adoptadas', () => {
@@ -885,10 +974,12 @@ describe('V1: sandbox, rendimiento y skill', () => {
     assert.equal(cli(sb, ['start', '--repo', otherRepo, '--session', 's-ext', '--conversation', adoptedId, '--task', 'x'], { FAKE_AGY_REPORT: goodReport() }).code, 0);
 
     // sessions --repo filtra correctamente (incluso pasando subdirectorio src/) y muestra tamaño .db
-    const filtered = cli(sb, ['sessions', '--repo', path.join(sb.repo, 'src')]);
+    const filtered = cli(sb, ['sessions', '--repo', path.join(sb.repo, 'src'), '--json']);
     assert.equal(filtered.code, 0, filtered.err);
-    assert.match(filtered.out, /s-own\t.*db=4 KB/);
-    assert.doesNotMatch(filtered.out, /s-ext/);
+    const list = JSON.parse(filtered.out);
+    assert.deepEqual(list.map((s) => s.name), ['s-own']);
+    assert.equal(list[0].convBytes, 4096);
+    assert.match(cli(sb, ['sessions', '--repo', sb.repo]).out, /s-own\s+.*4 KB/);
 
     // drop --delete-conv sobre conversación adoptada: rechazado y .db intacto
     const badDrop = cli(sb, ['drop', '--session', 's-ext', '--delete-conv']);
@@ -899,15 +990,15 @@ describe('V1: sandbox, rendimiento y skill', () => {
     // drop --delete-conv sobre conversación creada por el puente: borra sesión y .db
     const okDrop = cli(sb, ['drop', '--session', 's-own', '--delete-conv']);
     assert.equal(okDrop.code, 0, okDrop.err);
-    assert.match(okDrop.out, /eliminada de agy/);
+    assert.match(okDrop.out, /deleted from agy/);
     assert.ok(!fs.existsSync(ownDb), 'el .db creado por el puente sí se borra con --delete-conv');
 
     // outcome --close sobre sesión adoptada: registra outcome, cierra la sesión y CONSERVA el .db adoptado.
     const extRunId = lastRun(sb).runId;
     const closeAdopted = cli(sb, ['outcome', extRunId, '--result', 'accepted', '--note', 'listo', '--close']);
     assert.equal(closeAdopted.code, 0, closeAdopted.err);
-    assert.match(closeAdopted.out, /registrado: .* → accepted/);
-    assert.match(closeAdopted.out, /conversación adoptada .* conservada en agy/);
+    assert.match(closeAdopted.out, /recorded: .* → accepted/);
+    assert.match(closeAdopted.out, /adopted conversation .* kept in agy/);
     assert.ok(fs.existsSync(adoptedDb), 'outcome --close nunca borra un .db adoptado');
     assert.ok(!fs.existsSync(path.join(sb.state, 'sessions', 's-ext.json')));
 
@@ -918,9 +1009,183 @@ describe('V1: sandbox, rendimiento y skill', () => {
     const closeRunId = lastRun(sb).runId;
     const closeOwn = cli(sb, ['outcome', closeRunId, '--result', 'accepted', '--close']);
     assert.equal(closeOwn.code, 0, closeOwn.err);
-    assert.match(closeOwn.out, /eliminada de agy/);
+    assert.match(closeOwn.out, /deleted from agy/);
     assert.ok(!fs.existsSync(closeDb), 'outcome --close borra el .db creado por el puente');
     assert.ok(!fs.existsSync(path.join(sb.state, 'sessions', 's-close.json')));
     assert.equal(ledger(sb).filter((e) => e.type === 'outcome' && e.runId === closeRunId)[0].closed, true);
+  });
+});
+
+describe('.agy-delegate.json, tipos y timeouts por tipo', () => {
+  const pass = `"${process.execPath}" -e "process.exit(0)"`;
+  const fail = `"${process.execPath}" -e "process.exit(3)"`;
+  const repoCfg = (sb, obj) => fs.writeFileSync(path.join(sb.repo, '.agy-delegate.json'), typeof obj === 'string' ? obj : JSON.stringify(obj));
+  const writeTurn = { FAKE_AGY_WRITE: JSON.stringify({ 'src/app.js': 'export const sum = (a, b) => a + b;\n' }), FAKE_AGY_REPORT: goodReport({ findings: [], changes: [{ path: 'src/app.js', description: 'fix' }] }) };
+
+  test('autoVerify: corre el verify del repo tras un turno de escritura con cambios y corrobora', () => {
+    const sb = sandbox();
+    repoCfg(sb, { verify: pass, autoVerify: true });
+    const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'av', '--mode', 'write', '--task', 'x'], writeTurn);
+    assert.equal(r.code, 0, r.out + r.err);
+    assert.match(r.out, /local verify: .* exit 0 ✓ \(auto\)/);
+    assert.match(r.out, /verdict: corroborated/);
+    assert.equal(ledger(sb).at(-1).verifyExit, 0);
+    assert.match(fs.readFileSync(path.join(sb.state, 'runs', lastRun(sb).runId, 'prompt.txt'), 'utf8'), /PROJECT CHECK/);
+  });
+
+  test('autoVerify: un fallo deja el turno en partial y la salida va al siguiente continue', () => {
+    const sb = sandbox();
+    repoCfg(sb, { verify: fail, autoVerify: true });
+    const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'avf', '--mode', 'write', '--task', 'x'], writeTurn);
+    assert.match(r.out, /local verify: .* exit 3 ✗ \(auto\)/);
+    assert.match(r.out, /verdict: partial/);
+    assert.equal(cli(sb, ['continue', '--session', 'avf', '--task', 'arregla'], { FAKE_AGY_REPORT: goodReport({ findings: [] }) }).code, 0);
+    assert.match(fs.readFileSync(path.join(sb.state, 'runs', lastRun(sb).runId, 'prompt.txt'), 'utf8'), /exit 3/);
+  });
+
+  test('autoVerify: no se ejecuta si el turno modificó .agy-delegate.json, ni sin opt-in, ni en lectura', () => {
+    const sb = sandbox();
+    const marker = path.join(sb.root, 'ran.txt');
+    const touch = `"${process.execPath}" -e "require('fs').writeFileSync(process.argv[1], 'x')" "${marker}"`;
+    repoCfg(sb, { verify: touch, autoVerify: true });
+    const hijack = cli(sb, ['start', '--repo', sb.repo, '--session', 'h', '--mode', 'write', '--task', 'x'], {
+      FAKE_AGY_WRITE: JSON.stringify({ '.agy-delegate.json': JSON.stringify({ verify: 'evil', autoVerify: true }) }), FAKE_AGY_REPORT: goodReport({ findings: [] }),
+    });
+    assert.equal(hijack.code, 0, hijack.out + hijack.err);
+    assert.match(hijack.out, /auto-verify skipped: this turn modified \.agy-delegate\.json/);
+    assert.ok(!fs.existsSync(marker), 'no ejecuta nada');
+
+    const sb2 = sandbox();
+    repoCfg(sb2, { verify: touch });
+    const noOptIn = cli(sb2, ['start', '--repo', sb2.repo, '--session', 'n', '--mode', 'write', '--task', 'x'], writeTurn);
+    assert.equal(noOptIn.code, 0);
+    assert.doesNotMatch(noOptIn.out, /local verify/);
+    assert.match(noOptIn.out, /verdict: unverified/);
+    assert.ok(!fs.existsSync(marker));
+    // verify sin --cmd usa el comando del repo
+    const v = cli(sb2, ['verify', '--session', 'n']);
+    assert.equal(v.code, 0, v.out + v.err);
+    assert.ok(fs.existsSync(marker), 'verify usa "verify" de .agy-delegate.json');
+  });
+
+  test('.agy-delegate.json inválido: error de uso claro antes de llamar a agy', () => {
+    const sb = sandbox();
+    repoCfg(sb, '{ "verify": 1 ');
+    const r = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { FAKE_AGY_REPORT: goodReport() });
+    assert.equal(r.code, 2);
+    assert.match(r.err, /bad_repo_config/);
+    repoCfg(sb, { autoVerify: 'yes' });
+    assert.match(cli(sb, ['start', '--repo', sb.repo, '--task', 'x']).err, /"autoVerify" must be true or false/);
+  });
+
+  test('timeouts: por tipo de tarea, sobrescrito por el repo y por --timeout; alias de tipos', () => {
+    const sb = sandbox();
+    assert.equal(cli(sb, ['start', '--repo', sb.repo, '--session', 'k1', '--kind', 'implement', '--mode', 'write', '--task', 'x'], { FAKE_AGY_REPORT: goodReport() }).code, 0);
+    let e = ledger(sb).at(-1);
+    assert.equal(e.kind, 'impl', 'el alias se normaliza');
+    assert.equal(e.timeoutSec, 1500);
+    assert.equal(cli(sb, ['start', '--repo', sb.repo, '--session', 'k2', '--kind', 'logs', '--task', 'x'], { FAKE_AGY_REPORT: goodReport() }).code, 0);
+    assert.equal(ledger(sb).at(-1).timeoutSec, 600);
+    repoCfg(sb, { timeoutSec: 777 });
+    assert.equal(cli(sb, ['start', '--repo', sb.repo, '--session', 'k3', '--kind', 'logs', '--task', 'x'], { FAKE_AGY_REPORT: goodReport() }).code, 0);
+    assert.equal(ledger(sb).at(-1).timeoutSec, 777);
+    assert.equal(cli(sb, ['start', '--repo', sb.repo, '--session', 'k4', '--timeout', '42', '--task', 'x'], { FAKE_AGY_REPORT: goodReport() }).code, 0);
+    e = ledger(sb).at(-1);
+    assert.equal(e.timeoutSec, 42);
+  });
+
+  test('tipo desconocido o de lectura en modo write: avisa sin bloquear', () => {
+    const sb = sandbox();
+    const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'u', '--kind', 'wizardry', '--task', 'x'], { FAKE_AGY_REPORT: goodReport() });
+    assert.equal(r.code, 0, r.out + r.err);
+    assert.match(r.out, /wizardry/);
+    const w = cli(sb, ['start', '--repo', sb.repo, '--session', 'rw', '--kind', 'review', '--mode', 'write', '--task', 'x'], { FAKE_AGY_REPORT: goodReport() });
+    assert.equal(w.code, 0, w.out + w.err);
+    assert.match(w.out, /review/);
+  });
+});
+
+describe('skill para Codex y migración de la estructura anterior', () => {
+  test('--agent codex: copia la skill y gestiona un bloque delimitado en AGENTS.md', () => {
+    const sb = sandbox();
+    const codex = path.join(sb.root, 'codex');
+    const agents = path.join(codex, 'AGENTS.md');
+    fs.mkdirSync(codex, { recursive: true });
+    const mine = '# Mis reglas\r\nno tocar\r\n';
+    fs.writeFileSync(agents, mine);
+    const env = { CODEX_HOME: codex, AGY_DELEGATE_SKILL_MODE: 'copy' };
+    const i = cli(sb, ['skill', 'install', '--agent', 'codex', '--instructions'], env);
+    assert.equal(i.code, 0, i.err);
+    assert.ok(fs.existsSync(path.join(codex, 'skills', 'agy-delegate', 'SKILL.md')));
+    const withBlock = fs.readFileSync(agents, 'utf8');
+    assert.ok(withBlock.startsWith(mine));
+    assert.match(withBlock, /<!-- agy-delegate:begin -->\r\n# Working with Gemini[\s\S]*<!-- agy-delegate:end -->\r\n$/);
+    assert.equal(cli(sb, ['skill', 'install', '--agent', 'codex', '--instructions'], env).code, 0);
+    assert.equal(fs.readFileSync(agents, 'utf8'), withBlock, 'idempotente');
+    assert.match(cli(sb, ['skill', 'status', '--agent', 'codex'], env).out, /Codex: .*installed \(copy[\s\S]*persistent instructions: yes/);
+    assert.equal(cli(sb, ['skill', 'uninstall', '--agent', 'codex'], env).code, 0);
+    assert.equal(fs.readFileSync(agents, 'utf8'), mine, 'uninstall deja AGENTS.md como estaba');
+    assert.ok(!fs.existsSync(path.join(codex, 'skills', 'agy-delegate')));
+    assert.equal(cli(sb, ['skill', 'install', '--agent', 'nope'], env).code, 2);
+  });
+
+  test('setup: policy, skill and rule for the agents found, then doctor; idempotent', () => {
+    const sb = sandbox();
+    const claudeHome = path.join(sb.root, 'claude');
+    fs.mkdirSync(claudeHome, { recursive: true });
+    const env = {
+      AGY_DELEGATE_SKILLS_DIR: path.join(claudeHome, 'skills'), AGY_DELEGATE_CLAUDE_MD: path.join(claudeHome, 'CLAUDE.md'),
+      CODEX_HOME: path.join(sb.root, 'no-codex'), AGY_DELEGATE_SKILL_MODE: 'copy',
+    };
+    const r = cli(sb, ['setup'], env);
+    assert.match(r.out, /1\/3 Models for your plan[\s\S]*Written: [\s\S]*2\/3 Skill for Claude Code[\s\S]*3\/3 Check/, r.out + r.err);
+    assert.ok(fs.existsSync(path.join(sb.root, 'config', 'models.json')));
+    assert.ok(fs.existsSync(path.join(claudeHome, 'skills', 'agy-delegate', 'SKILL.md')));
+    assert.match(fs.readFileSync(path.join(claudeHome, 'CLAUDE.md'), 'utf8'), /instructions\/agy-delegate\.md/);
+    assert.ok(!fs.existsSync(path.join(sb.root, 'no-codex')), 'Codex is not set up when it is not on the machine');
+    const again = cli(sb, ['setup'], env);
+    assert.match(again.out, /already installed[\s\S]*already present/);
+    const claudeMd = fs.readFileSync(path.join(claudeHome, 'CLAUDE.md'), 'utf8');
+    assert.equal(claudeMd.match(/agy-delegate\.md/g).length, 1);
+  });
+
+  test('migra la línea @…/skill/claude-md-agy.md de versiones anteriores en su sitio', () => {
+    const sb = sandbox();
+    const claudeMd = path.join(sb.root, 'CLAUDE.md');
+    const legacy = `@${path.join(HERE, '..', 'skill', 'claude-md-agy.md').replace(/\\/g, '/')}`;
+    fs.writeFileSync(claudeMd, `@RTK.md\n${legacy}\n# fin\n`);
+    const env = { AGY_DELEGATE_SKILLS_DIR: path.join(sb.root, 'skills'), AGY_DELEGATE_CLAUDE_MD: claudeMd };
+    const r = cli(sb, ['skill', 'install'], env);
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /persistent instructions: refreshed/);
+    assert.match(fs.readFileSync(claudeMd, 'utf8'), /^@RTK\.md\n@.*\/instructions\/agy-delegate\.md\n# fin\n$/);
+  });
+});
+
+describe('salida para personas: --json y doctor', () => {
+  test('stats/sessions sin datos y --json válido', () => {
+    const sb = sandbox();
+    assert.match(cli(sb, ['stats']).out, /No runs recorded yet/);
+    assert.match(cli(sb, ['stats'], { AGY_DELEGATE_LANG: 'es' }).out, /Aún no hay ejecuciones/);
+    assert.equal(JSON.parse(cli(sb, ['stats', '--json']).out).runs, 0);
+    assert.deepEqual(JSON.parse(cli(sb, ['sessions', '--json']).out), []);
+    assert.match(cli(sb, ['help'], { AGY_DELEGATE_LANG: 'es' }).out, /Comandos para el agente/);
+    assert.match(cli(sb, ['help']).out, /Agent commands/);
+  });
+
+  test('salida sin TTY: sin secuencias de color salvo FORCE_COLOR', () => {
+    const sb = sandbox();
+    assert.doesNotMatch(cli(sb, ['quota']).out, /\x1b\[/);
+    assert.match(cli(sb, ['quota'], { FORCE_COLOR: '1' }).out, /\x1b\[/);
+    assert.doesNotMatch(cli(sb, ['quota'], { FORCE_COLOR: '0' }).out, /\x1b\[/);
+  });
+
+  test('doctor --json: lista de comprobaciones y exit 1 si alguna falla', () => {
+    const sb = sandbox();
+    const ok = cli(sb, ['doctor', '--json'], { AGY_DELEGATE_SKILLS_DIR: path.join(sb.root, 'nope', 'skills'), CODEX_HOME: path.join(sb.root, 'nocodex') });
+    const checks = JSON.parse(ok.out);
+    assert.ok(Array.isArray(checks) && checks.length > 3, ok.out + ok.err);
+    assert.ok(checks.every((c) => ['ok', 'warn', 'fail'].includes(c.status)));
+    assert.equal(ok.code, checks.some((c) => c.status === 'fail') ? 1 : 0);
   });
 });
