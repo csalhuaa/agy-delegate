@@ -73,10 +73,19 @@ test('buildPolicy (plan solo Flash): tiers prestados, sin Argon ni fallback', ()
   assert.ok(notes.some((n) => n.startsWith('tier argon')));
 });
 
-test('buildPolicy: un grupo propio que /usage no informa no se mezcla con el general', () => {
+test('buildPolicy: a separate group that /usage no longer reports is merged into the general one', () => {
   const { policy, notes } = buildPolicy(BASE, parseModelList(PRO_LIST), ['Gemini Models', 'Claude and GPT models']);
+  assert.equal(policy.groups.argon, undefined);
+  assert.ok(policy.groups.gemini.families.some((f) => f.label === 'Gemini 4 Argon'));
+  assert.equal(policy.tiers.argon.model, 'gemini-4-argon-medium', 'still selectable explicitly');
+  assert.ok(policy.tiers.argon.fallbackOnly);
+  assert.deepEqual(policy.fallback, {}, 'no fallback to the same quota group');
+  assert.ok(notes.some((n) => n.includes('Gemini 4 Argon → Gemini Models')));
+});
+
+test('buildPolicy: without a general Gemini group, an unreported separate group stays separate (fails closed)', () => {
+  const { policy, notes } = buildPolicy(BASE, parseModelList(PRO_LIST), ['Claude and GPT models']);
   assert.equal(policy.groups.argon.usageGroup, 'Gemini 4 Argon');
-  assert.ok(!policy.groups.gemini.families.some((f) => f.label.includes('Argon')));
   assert.ok(notes.some((n) => n.includes('"Gemini 4 Argon"')));
 });
 

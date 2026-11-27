@@ -14,7 +14,7 @@
     "argon": {
       "usageGroup": "Gemini 4 Argon",
       "allowed": true,
-      "_note": "Separate weekly quota on Pro, no 5-hour window. Never chosen by default: only with an explicit --tier/--model, or --allow-fallback when the main group is below its threshold. Warns when spending faster than the linear weekly pace.",
+      "_note": "Plans that report Argon as its own /usage group (older Pro plans: weekly quota, no 5-hour window) keep it separate; `init` merges it into the main group when /usage no longer reports it. Never chosen by default: only with an explicit --tier/--model, or --allow-fallback when the main group is below its threshold. Warns when spending faster than the linear weekly pace.",
       "pace": { "slack": 0.15 },
       "families": [{ "prefix": "gemini-4-argon-", "label": "Gemini 4 Argon" }]
     },
@@ -50,7 +50,7 @@
       "model": "gemini-4-argon-medium",
       "candidates": ["gemini-*-argon-medium"],
       "fallbackOnly": true,
-      "why": "separate weekly quota; useful when the main group is exhausted or for long terminal sessions"
+      "why": "Argon, only on request (--tier argon); on plans where it has its own quota, also the authorized fallback when the main group runs out"
     }
   },
   "kinds": {

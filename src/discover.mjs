@@ -65,12 +65,14 @@ export function assignGroups(models, usageGroupNames, basePolicy = { groups: {} 
   const groups = {};
   const unassigned = [];
   const unreported = new Set();
+  const merged = new Set();
   const add = (key, usageGroup, allowed, fam, extra = {}) => {
     groups[key] ??= { usageGroup, allowed, families: [], ...extra };
     groups[key].families.push({ prefix: fam.prefix, label: fam.label });
   };
-  // Grupos con cuota propia que ya conoce la política del paquete (p. ej. Argon): /usage puede no
-  // informarlos en un momento dado, y meterlos en el grupo general falsearía el control de cuota.
+  // Separate-quota groups known to the package policy (e.g. Argon). If /usage reports them they keep their
+  // own group; if it does not but reports a general Gemini group, the plan merged them into it; with no
+  // general group either they stay separate and blocked (fails closed).
   const known = new Map();
   for (const [key, g] of Object.entries(basePolicy.groups ?? {})) {
     if (key === 'gemini' || key === 'thirdparty') continue;
@@ -79,8 +81,14 @@ export function assignGroups(models, usageGroupNames, basePolicy = { groups: {} 
   for (const f of families.values()) {
     const isGemini = f.prefix.startsWith('gemini-');
     const k = known.get(f.prefix.toLowerCase());
-    if (k) {
-      if (!lower.includes(k.usageGroup.toLowerCase())) unreported.add(k.usageGroup);
+    if (k && lower.includes(k.usageGroup.toLowerCase())) add(k.key, k.usageGroup, true, f, { dedicated: true });
+    else if (k && isGemini && generic) {
+      // The plan no longer reports a separate quota for it (e.g. Google merged Argon into "Gemini Models"):
+      // it shares the general group's quota, which is what /usage measures.
+      merged.add(`${f.label} → ${generic}`);
+      add('gemini', generic, true, f);
+    } else if (k) {
+      unreported.add(k.usageGroup);
       add(k.key, k.usageGroup, true, f, { dedicated: true });
     } else if (isGemini && dedicated.has(f.label.toLowerCase())) {
       const name = usageGroupNames[lower.indexOf(f.label.toLowerCase())];
@@ -89,7 +97,7 @@ export function assignGroups(models, usageGroupNames, basePolicy = { groups: {} 
     else if (!isGemini && third) add('thirdparty', third, false, f);
     else unassigned.push(f.label);
   }
-  return { groups, unassigned, unreported: [...unreported] };
+  return { groups, unassigned, unreported: [...unreported], merged: [...merged] };
 }
 
 /**
@@ -98,7 +106,7 @@ export function assignGroups(models, usageGroupNames, basePolicy = { groups: {} 
  * "fallbackOnly" (cuota propia, p. ej. Argon), que se omiten si el plan no los incluye.
  */
 export function buildPolicy(basePolicy, models, usageGroupNames) {
-  const { groups, unassigned, unreported } = assignGroups(models, usageGroupNames, basePolicy);
+  const { groups, unassigned, unreported, merged } = assignGroups(models, usageGroupNames, basePolicy);
   // Conserva los ajustes de la política del paquete para el mismo grupo (ritmo semanal, deshabilitado).
   for (const [key, g] of Object.entries(groups)) {
     const base = basePolicy.groups?.[key];
@@ -126,7 +134,10 @@ export function buildPolicy(basePolicy, models, usageGroupNames) {
     notes.push(`tier ${name}: no candidate available; uses ${tiers[donor].model} (tier ${donor})`);
   }
   const fallback = {};
-  for (const [g, tier] of Object.entries(basePolicy.fallback ?? {})) if (tiers[tier] && groups[g]) fallback[g] = tier;
+  // A fallback only makes sense towards another quota group.
+  const groupOf = (id) => Object.entries(groups).find(([, g]) => g.families.some((f) => id.toLowerCase().startsWith(f.prefix)))?.[0];
+  for (const [g, tier] of Object.entries(basePolicy.fallback ?? {})) if (tiers[tier] && groups[g] && groupOf(tiers[tier].model) !== g) fallback[g] = tier;
+  for (const m of merged) notes.push(`${m}: no separate quota reported by /usage, so it shares that group's quota`);
   for (const u of unreported) notes.push(`/usage does not report group "${u}" right now: its models are only used while its quota can be read (fails closed)`);
   if (unassigned.length) notes.push(`families without a recognizable quota group (not used): ${unassigned.join(', ')}`);
   return { policy: { groups, tiers, fallback }, notes, ok: Boolean(tiers.standard && tiers.light && tiers.deep) };

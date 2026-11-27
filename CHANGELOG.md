@@ -23,6 +23,11 @@ First public-ready version, renamed from `claude-agy-bridge` to `agy-delegate`.
 - `--allow-argon` is now `--allow-fallback` (the old flag still works).
 - A write turn with real changes but failing tests is `partial` (was `unsupported`) and counts towards the rework
   guard.
+- `init` follows `/usage` for separate quota groups: a group the plan no longer reports (Argon, now part of
+  "Gemini Models") is merged into the main group instead of staying blocked, and no fallback is set to the same
+  quota group.
+- `sessions` shows a lock left by a dead process as `interrupted` instead of `running`; `doctor` labels quota as
+  remaining.
 - `skill install` no longer edits the agent's global instructions unless `--instructions` is given; links and
   import lines from the previous layout are migrated.
 

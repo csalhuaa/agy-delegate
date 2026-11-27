@@ -116,8 +116,10 @@ local verify: `npm test` → exit 0 ✓ (auto)
 `investigate` or `audit` are normalized. Precedence: `--model` > `--tier` > kind > mode default. Each kind also
 has a default timeout taken from real usage (implementation turns: median ~14 minutes).
 
-Claude and GPT models offered through Antigravity are never used. A separate-quota tier (such as Argon on Pro)
-is only used with `--tier`, `--model`, or `--allow-fallback` when the main group is below its threshold.
+Claude and GPT models offered through Antigravity are never used. The `argon` tier
+is only used on request (`--tier argon`, `--model`). On plans where `/usage` reports it as a separate quota
+group, `--allow-fallback` also lets it stand in when the main group is below its threshold; where it shares the
+main group's quota (the current Google AI Pro plan), `init` merges it and there is no fallback.
 
 ### Per-repository settings: `.agy-delegate.json`
 
