@@ -54,13 +54,20 @@ longer available. Each step is also available on its own (below).
 | Agent | Command | What it installs |
 |---|---|---|
 | Claude Code | `agy-delegate skill install` | `~/.claude/skills/agy-delegate` |
-| Codex | `agy-delegate skill install --agent codex` | `$CODEX_HOME/skills/agy-delegate` (default `~/.codex`) |
+| Codex | `agy-delegate skill install --agent codex` | `~/.agents/skills/agy-delegate` (a copy in the deprecated `~/.codex/skills` is moved) |
 | Both | `agy-delegate skill install --agent all` | both of the above |
 
 Add `--instructions` to also add a short "delegate by default" rule to the agent's global instructions (an
 `@import` line in `~/.claude/CLAUDE.md`, or a delimited block in `~/.codex/AGENTS.md`). Without it, the agent
 decides from the skill description alone, which in practice delegates less often. `skill uninstall` removes
 exactly what install added and nothing else.
+
+**Per project (for teams).** `agy-delegate setup --project` (or `skill install --project`, both with an optional
+`--repo DIR`, default the current directory) puts the skill and the rule inside the repository instead:
+`.claude/skills/agy-delegate` and a block in `CLAUDE.md` for Claude Code, `.agents/skills/agy-delegate` and a block
+in `AGENTS.md` for Codex. Commit them and everyone who clones the repository gets the skill; each person still needs
+the CLI (`npm i -g agy-delegate`) and agy signed in. The model policy stays personal, since it depends on each
+person's plan.
 
 Claude Code users can also install the skill as a plugin (the CLI above is still required):
 
