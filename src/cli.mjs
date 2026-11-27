@@ -37,13 +37,14 @@ Agent commands (plain output for Claude Code, Codex or any agent with a shell):
   outcome   RUN_ID --result accepted|rework|rejected [--note TEXT] [--close]
 
 Setup and status (for humans; --json for machines):
+  setup     [--agent A] [--no-instructions]  everything in one step: init + skill install + doctor
   init      [--dry-run] [--force]      detect your plan's models and quota groups (no quota used)
   doctor                               check agy, models, permissions, quota and installation
   quota                                remaining quota per group
   stats                                acceptance, rework, time and quota per task kind and model
   sessions  [--repo DIR]               open sessions
   skill     install|uninstall|status [--agent claude|codex|all] [--instructions]
-  prune     [--keep N] [--dry-run] · cancel --session NAME · drop --session NAME [--delete-conv]
+  prune     [--keep N] [--idle-days N] [--dry-run] · cancel --session NAME · drop --session NAME [--delete-conv]
 
 Kinds: explore, bug-hunt, debug, review, tests (standard) · impl, architecture (deep) · logs, inventory,
 docs (light). Model: --model > --tier > kind > mode default. --allow-fallback allows the separate-quota
@@ -67,13 +68,14 @@ Comandos para el agente (salida plana para Claude Code, Codex o cualquier agente
   outcome   RUN_ID --result accepted|rework|rejected [--note TEXTO] [--close]
 
 Configuración y estado (para personas; --json para máquinas):
+  setup     [--agent A] [--no-instructions]  todo en un paso: init + skill install + doctor
   init      [--dry-run] [--force]      detecta los modelos y grupos de cuota de tu plan (sin gastar cuota)
   doctor                               comprueba agy, modelos, permisos, cuota e instalación
   quota                                cuota restante por grupo
   stats                                aceptación, retrabajo, tiempo y cuota por tipo de tarea y modelo
   sessions  [--repo DIR]               sesiones abiertas
   skill     install|uninstall|status [--agent claude|codex|all] [--instructions]
-  prune     [--keep N] [--dry-run] · cancel --session NOMBRE · drop --session NOMBRE [--delete-conv]
+  prune     [--keep N] [--idle-days N] [--dry-run] · cancel --session NOMBRE · drop --session NOMBRE [--delete-conv]
 
 Tipos: explore, bug-hunt, debug, review, tests (standard) · impl, architecture (deep) · logs, inventory,
 docs (light). Modelo: --model > --tier > tipo > modo. --allow-fallback permite el tier con cuota propia
@@ -89,9 +91,9 @@ const OPTIONS = {
   isolation: { type: 'string' }, 'verify-timeout': { type: 'string' }, kind: { type: 'string' },
   exclude: { type: 'string', multiple: true }, link: { type: 'string', multiple: true }, conversation: { type: 'string' },
   refresh: { type: 'boolean' }, 'allow-stale': { type: 'boolean' }, 'force-turn': { type: 'boolean' },
-  section: { type: 'string' }, result: { type: 'string' }, note: { type: 'string' }, keep: { type: 'string' },
+  section: { type: 'string' }, result: { type: 'string' }, note: { type: 'string' }, keep: { type: 'string' }, 'idle-days': { type: 'string' },
   'dry-run': { type: 'boolean' }, 'delete-conv': { type: 'boolean' }, close: { type: 'boolean' }, force: { type: 'boolean' },
-  agent: { type: 'string' }, instructions: { type: 'boolean' },
+  agent: { type: 'string' }, instructions: { type: 'boolean' }, 'no-instructions': { type: 'boolean' },
   json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
 };
 
@@ -237,7 +239,8 @@ function dirBytes(dir) {
 }
 
 // Removes old runs/ and orphan copies in ws/. Never touches ledger.jsonl, a live session's last run, or sessions in use.
-function prune(cfg, { keep = 20, dryRun = false } = {}) {
+function prune(cfg, { keep = 20, dryRun = false, idleDays = sessionTtlDays() } = {}) {
+  const expired = expireSessions(cfg, { days: idleDays, dryRun });
   const keepRuns = new Set();
   const activeWs = new Set();
   if (fs.existsSync(cfg.sessionsDir)) {
@@ -282,8 +285,9 @@ function prune(cfg, { keep = 20, dryRun = false } = {}) {
       if (!dryRun) fs.rmSync(p, { recursive: true, force: true });
     }
   }
-  if (!removedRuns.length && !removedWs.length) return tr(`Nothing to clean (keeping the last ${keep} runs and active sessions).`, `Nada que limpiar (se conservan las últimas ${keep} ejecuciones y las sesiones activas).`);
-  const what = tr(`${removedRuns.length} old run(s), ${removedWs.length} orphan copy(ies) (${fmtBytes(bytes)}; ledger intact)`,
+  const expMsg = expired.length ? tr(`${expired.length} session(s) idle for ${idleDays}+ days (${expired.join(', ')}), `, `${expired.length} sesión(es) inactiva(s) ${idleDays}+ días (${expired.join(', ')}), `) : '';
+  if (!removedRuns.length && !removedWs.length && !expired.length) return tr(`Nothing to clean (keeping the last ${keep} runs and active sessions).`, `Nada que limpiar (se conservan las últimas ${keep} ejecuciones y las sesiones activas).`);
+  const what = expMsg + tr(`${removedRuns.length} old run(s), ${removedWs.length} orphan copy(ies) (${fmtBytes(bytes)}; ledger intact)`,
     `${removedRuns.length} ejecución(es) antigua(s), ${removedWs.length} copia(s) huérfana(s) (${fmtBytes(bytes)}; ledger intacto)`);
   return `${dryRun ? tr('Dry run, would remove', 'Simulación, se eliminarían') : tr('Removed', 'Eliminado')}: ${what}`;
 }
@@ -293,7 +297,9 @@ function prune(cfg, { keep = 20, dryRun = false } = {}) {
 function dropSession(cfg, name, { deleteConv = false, keepAdopted = false } = {}) {
   const s = loadSession(cfg, checkName(name));
   if (!s) throw new BridgeError('session_missing', `Session "${name}" does not exist`, EXIT.usage);
-  if (readLock(cfg, s.name)) throw new BridgeError('session_busy', `Session "${name}" is in use`, EXIT.conflict);
+  const lock = readLock(cfg, s.name);
+  if (lock && isAlive(lock.pid)) throw new BridgeError('session_busy', `Session "${name}" is in use`, EXIT.conflict);
+  if (lock) fs.rmSync(path.join(cfg.sessionsDir, `${s.name}.lock`), { force: true }); // left by a dead process
   if (deleteConv && s.adopted && !keepAdopted) {
     throw new BridgeError('adopted_conversation', `The adopted conversation ${s.conversationId ?? ''} was created outside the bridge and is never deleted. Run drop without --delete-conv to remove only the bridge session.`, EXIT.conflict);
   }
@@ -311,6 +317,42 @@ function dropSession(cfg, name, { deleteConv = false, keepAdopted = false } = {}
     convMsg = `adopted conversation ${s.conversationId ?? '-'} kept in agy`;
   }
   return `Session ${s.name} removed${copyWs ? ' with its copy' : ' (the repository is untouched)'}; ${convMsg}.`;
+}
+
+/** Default inactivity after which a session is closed automatically (`start` and `prune`). */
+const SESSION_TTL_DAYS = 7;
+
+/**
+ * Closes sessions with no activity for `days` days and no live turn, as `outcome --close` would: the bridge
+ * session, its copy and the agy conversation the bridge created (adopted conversations are kept).
+ * @param {any} cfg @param {{ days?: number, dryRun?: boolean }} [o]
+ */
+function expireSessions(cfg, { days = SESSION_TTL_DAYS, dryRun = false } = {}) {
+  if (!(days > 0) || !fs.existsSync(cfg.sessionsDir)) return [];
+  const cutoff = Date.now() - days * 86400e3;
+  const out = [];
+  for (const f of fs.readdirSync(cfg.sessionsDir).filter((x) => x.endsWith('.json') && !x.endsWith('.fingerprint.json'))) {
+    let s;
+    try { s = readJson(path.join(cfg.sessionsDir, f)); } catch { continue; }
+    const t = Date.parse(s.updatedAt ?? s.createdAt ?? '');
+    if (!s.name || !(t < cutoff)) continue;
+    const lock = readLock(cfg, s.name);
+    if (lock && isAlive(lock.pid)) continue;
+    if (!dryRun) {
+      try { dropSession(cfg, s.name, { deleteConv: true, keepAdopted: true }); } catch { continue; }
+      appendLedger(cfg, { type: 'session_expired', session: s.name, idleDays: days });
+    }
+    out.push(s.name);
+  }
+  return out;
+}
+
+/** `AGY_DELEGATE_SESSION_TTL_DAYS` (0 disables automatic expiry). */
+function sessionTtlDays() {
+  const v = process.env.AGY_DELEGATE_SESSION_TTL_DAYS;
+  if (v === undefined || v === '') return SESSION_TTL_DAYS;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : SESSION_TTL_DAYS;
 }
 
 function sessionsData(cfg, repo) {
@@ -586,6 +628,31 @@ function skill(cfg, action, { agent = 'claude', instructions = false } = {}) {
   return L.join('\n');
 }
 
+// --------------------------------------------------------------------------------------------- setup
+
+/**
+ * One-step setup: model policy for the user's plan, the skill (plus the "delegate by default" rule) for every
+ * agent found on this machine, then the doctor report. Each step is idempotent, so setup can be re-run.
+ * @param {any} cfg @param {{ agent?: string, instructions?: boolean }} [o]
+ */
+function setup(cfg, { agent, instructions = true } = {}) {
+  const L = [S.bold(tr('1/3 Models for your plan', '1/3 Modelos de tu plan'))];
+  try { L.push(init(cfg)); } catch (e) {
+    if (!(e instanceof BridgeError) || e.code !== 'config_exists') throw e;
+    L.push(S.warn(tr(`${path.join(cfg.configDir, 'models.json')} was edited by hand: kept as is (agy-delegate init --force replaces it).`,
+      `${path.join(cfg.configDir, 'models.json')} se editó a mano: se mantiene (agy-delegate init --force lo reemplaza).`)));
+  }
+  const all = agentTargets();
+  // Agents present on this machine (their home folder exists); Claude Code when none is found.
+  const found = Object.keys(all).filter((n) => fs.existsSync(path.dirname(all[n].skillsDir)));
+  const names = agent ? (agent === 'all' ? Object.keys(all) : [agent]) : (found.length ? found : ['claude']);
+  L.push('', S.bold(tr(`2/3 Skill for ${names.map((n) => all[n]?.label ?? n).join(', ')}`, `2/3 Skill para ${names.map((n) => all[n]?.label ?? n).join(', ')}`)));
+  for (const n of names) L.push(skill(cfg, 'install', { agent: n, instructions }).split('\n').filter((l) => !l.includes('--instructions')).join('\n'));
+  const checks = doctorData(cfg);
+  L.push('', S.bold(tr('3/3 Check', '3/3 Comprobación')), renderDoctor(checks));
+  return { text: L.join('\n'), failed: checks.some((c) => c.status === 'fail') };
+}
+
 // -------------------------------------------------------------------------------------------- doctor
 
 function doctorData(cfg) {
@@ -685,6 +752,8 @@ export async function main(argv) {
       process.on('SIGINT', onSig);
       process.on('SIGTERM', onSig);
       if (process.platform === 'win32') process.on('SIGBREAK', onSig);
+      // Housekeeping: sessions nobody closed are closed after a week of inactivity (best effort).
+      if (cmd === 'start') try { expireSessions(cfg, { days: sessionTtlDays() }); } catch { /* never blocks a turn */ }
       const { exitCode, compact, run } = await delegate(cfg, {
         action: cmd, session: values.session, repo: values.repo, task: readTask(values), mode: values.mode, model: values.model,
         timeoutSec: num(values.timeout, 'timeout'), verify: values.verify,
@@ -727,7 +796,9 @@ export async function main(argv) {
     case 'prune': {
       const k = values.keep === undefined ? 20 : Number(values.keep);
       if (!Number.isInteger(k) || k < 0) throw new BridgeError('usage', '--keep must be an integer ≥ 0', EXIT.usage);
-      console.log(prune(cfg, { keep: k, dryRun: Boolean(values['dry-run']) }));
+      const idle = values['idle-days'] === undefined ? sessionTtlDays() : Number(values['idle-days']);
+      if (!Number.isFinite(idle) || idle < 0) throw new BridgeError('usage', '--idle-days must be a number ≥ 0', EXIT.usage);
+      console.log(prune(cfg, { keep: k, dryRun: Boolean(values['dry-run']), idleDays: idle }));
       return EXIT.ok;
     }
     case 'skill': console.log(skill(cfg, positionals[0], { agent: values.agent ?? 'claude', instructions: Boolean(values.instructions) })); return EXIT.ok;
@@ -745,6 +816,11 @@ export async function main(argv) {
       const checks = doctorData(cfg);
       print(values, checks, renderDoctor);
       return checks.some((c) => c.status === 'fail') ? EXIT.failed : EXIT.ok;
+    }
+    case 'setup': {
+      const r = setup(cfg, { agent: values.agent, instructions: !values['no-instructions'] });
+      console.log(r.text);
+      return r.failed ? EXIT.failed : EXIT.ok;
     }
     case 'init': console.log(init(cfg, { dryRun: Boolean(values['dry-run']), force: Boolean(values.force) })); return EXIT.ok;
     default: throw new BridgeError('usage', `Unknown command: ${cmd}. Run "agy-delegate help".`, EXIT.usage);

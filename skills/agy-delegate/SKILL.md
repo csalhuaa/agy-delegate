@@ -109,6 +109,7 @@ EOF
 - `accepted`: used as is or with minor touch-ups · `rework`: you had to fix or redo a significant part ·
   `rejected`: not useful.
 - Add `--close` when the task/PR is finished: it removes the session and the disposable agy conversation the
-  bridge created (adopted conversations are never deleted), keeping the ledger.
+  bridge created (adopted conversations are never deleted), keeping the ledger. Sessions nobody closes are
+  closed automatically after 7 days without activity.
 
 Outcomes plus the quota the bridge measures are what `stats` uses to tell what is worth delegating.

@@ -86,7 +86,8 @@ const REAL_USAGE = {"conversation_id":"","status":"SUCCESS","response":"…","du
 test('queryUsage/quotaCheck interpretan la salida real de /usage; la política cubre todos los modelos', async () => {
   const { queryUsage, quotaCheck, labelFamily, selectModel } = await import('../src/models.mjs');
   const { loadConfig } = await import('../src/config.mjs');
-  const policy = loadConfig().models;
+  // Package policy only: the developer's own user config must not change the result.
+  const policy = loadConfig({ AGY_DELEGATE_CONFIG: fs.mkdtempSync(path.join(os.tmpdir(), 'agyd-cfg-')) }).models;
   const u = queryUsage({ agyCmd: [process.execPath, '-e', `process.stdout.write(${JSON.stringify(JSON.stringify(REAL_USAGE))})`, '--'], env: process.env, cwd: process.cwd(), model: 'x' });
   assert.equal(u.ok, true, u.error);
   assert.equal(u.groups['Gemini 4 Argon'].weekly.remaining, 0.9679787755012512);

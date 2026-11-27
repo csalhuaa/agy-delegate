@@ -919,6 +919,41 @@ describe('V1: sandbox, rendimiento y skill', () => {
     assert.equal(ledger(sb).filter((e) => e.type === 'run').length, 2, 'ledger.jsonl intacto');
   });
 
+  test('sessions idle for a week are closed automatically (start and prune); stale locks do not block drop', () => {
+    const sb = sandbox();
+    const ok = { FAKE_AGY_REPORT: goodReport() };
+    assert.equal(cli(sb, ['start', '--repo', sb.repo, '--session', 'old', '--task', 'x'], ok).code, 0);
+    assert.equal(cli(sb, ['start', '--repo', sb.repo, '--session', 'recent', '--task', 'x'], ok).code, 0);
+    const sfile = path.join(sb.state, 'sessions', 'old.json');
+    const old = JSON.parse(fs.readFileSync(sfile, 'utf8'));
+    fs.writeFileSync(sfile, JSON.stringify({ ...old, updatedAt: new Date(Date.now() - 8 * 86400e3).toISOString() }));
+    // Lock left by a process that no longer exists.
+    fs.writeFileSync(path.join(sb.state, 'sessions', 'old.lock'), JSON.stringify({ pid: 2147483646, startedAt: old.createdAt }));
+    const listed = JSON.parse(cli(sb, ['sessions', '--json']).out);
+    assert.equal(listed.find((x) => x.name === 'old').inUse, null, 'a dead pid is not "running"');
+    assert.equal(listed.find((x) => x.name === 'old').staleLock, true);
+
+    const dry = cli(sb, ['prune', '--dry-run']);
+    assert.match(dry.out, /1 session\(s\) idle for 7\+ days \(old\)/);
+    assert.ok(fs.existsSync(sfile));
+    assert.match(cli(sb, ['prune', '--idle-days', '30', '--dry-run']).out, /^(?![\s\S]*session\(s\) idle)/, '--idle-days moves the threshold');
+
+    // The next start closes it (session, lock and the conversation the bridge created); the recent one stays.
+    const db = old.conversationId ? path.join(sb.agyHome, 'conversations', `${old.conversationId}.db`) : null;
+    assert.equal(cli(sb, ['start', '--repo', sb.repo, '--session', 'new', '--task', 'x'], ok).code, 0);
+    assert.ok(!fs.existsSync(sfile));
+    assert.ok(!fs.existsSync(path.join(sb.state, 'sessions', 'old.lock')));
+    if (db) assert.ok(!fs.existsSync(db));
+    assert.ok(session(sb, 'recent'));
+    assert.ok(ledger(sb).some((e) => e.type === 'session_expired' && e.session === 'old'));
+    // AGY_DELEGATE_SESSION_TTL_DAYS=0 disables it.
+    const rfile = path.join(sb.state, 'sessions', 'recent.json');
+    const rec = JSON.parse(fs.readFileSync(rfile, 'utf8'));
+    fs.writeFileSync(rfile, JSON.stringify({ ...rec, updatedAt: new Date(Date.now() - 90 * 86400e3).toISOString() }));
+    assert.equal(cli(sb, ['start', '--repo', sb.repo, '--session', 'other', '--task', 'x'], { ...ok, AGY_DELEGATE_SESSION_TTL_DAYS: '0' }).code, 0);
+    assert.ok(fs.existsSync(rfile));
+  });
+
   test('sessions --repo filtra por proyecto y muestra tamaño .db; drop --delete-conv respeta conversaciones adoptadas', () => {
     const sb = sandbox();
     const otherRepo = path.join(sb.root, 'otro');
@@ -1092,6 +1127,26 @@ describe('skill para Codex y migración de la estructura anterior', () => {
     assert.equal(fs.readFileSync(agents, 'utf8'), mine, 'uninstall deja AGENTS.md como estaba');
     assert.ok(!fs.existsSync(path.join(codex, 'skills', 'agy-delegate')));
     assert.equal(cli(sb, ['skill', 'install', '--agent', 'nope'], env).code, 2);
+  });
+
+  test('setup: policy, skill and rule for the agents found, then doctor; idempotent', () => {
+    const sb = sandbox();
+    const claudeHome = path.join(sb.root, 'claude');
+    fs.mkdirSync(claudeHome, { recursive: true });
+    const env = {
+      AGY_DELEGATE_SKILLS_DIR: path.join(claudeHome, 'skills'), AGY_DELEGATE_CLAUDE_MD: path.join(claudeHome, 'CLAUDE.md'),
+      CODEX_HOME: path.join(sb.root, 'no-codex'), AGY_DELEGATE_SKILL_MODE: 'copy',
+    };
+    const r = cli(sb, ['setup'], env);
+    assert.match(r.out, /1\/3 Models for your plan[\s\S]*Written: [\s\S]*2\/3 Skill for Claude Code[\s\S]*3\/3 Check/, r.out + r.err);
+    assert.ok(fs.existsSync(path.join(sb.root, 'config', 'models.json')));
+    assert.ok(fs.existsSync(path.join(claudeHome, 'skills', 'agy-delegate', 'SKILL.md')));
+    assert.match(fs.readFileSync(path.join(claudeHome, 'CLAUDE.md'), 'utf8'), /instructions\/agy-delegate\.md/);
+    assert.ok(!fs.existsSync(path.join(sb.root, 'no-codex')), 'Codex is not set up when it is not on the machine');
+    const again = cli(sb, ['setup'], env);
+    assert.match(again.out, /already installed[\s\S]*already present/);
+    const claudeMd = fs.readFileSync(path.join(claudeHome, 'CLAUDE.md'), 'utf8');
+    assert.equal(claudeMd.match(/agy-delegate\.md/g).length, 1);
   });
 
   test('migra la línea @…/skill/claude-md-agy.md de versiones anteriores en su sitio', () => {

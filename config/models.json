@@ -27,7 +27,7 @@
       ]
     }
   },
-  "_hydrogen": "gemini-4-hydrogen-* is still allowed with --model (e.g. bulky tasks where half the cost per token matters more than quality); it is not a default tier.",
+  "_hydrogen": "gemini-4-hydrogen-* is the standard/deep model on plans without Neon (e.g. the free plan: Hydrogen + Flash). Where Neon exists it is used with --model only (bulky tasks where half the cost per token matters more than quality).",
   "_excluded": "Orchestrator (gemini-pro-orchestrator-*) is excluded: it splits work across subagents and models, so its cost and effective model are less predictable and verifiable.",
   "_candidates": "`agy-delegate init` resolves each tier to the first candidate available in your plan ('*' = version, the highest wins) and writes the result to your user config. 'model' is the default without init. fallbackOnly: a separate-quota tier used only explicitly or as an authorized fallback.",
   "tiers": {
@@ -38,12 +38,12 @@
     },
     "standard": {
       "model": "gemini-4-neon-medium",
-      "candidates": ["gemini-*-neon-medium", "gemini-*-pro-medium", "gemini-*-flash-high"],
+      "candidates": ["gemini-*-neon-medium", "gemini-*-pro-medium", "gemini-*-hydrogen-medium", "gemini-*-flash-high"],
       "why": "investigation, debugging and tests: the most capable model of the main group at moderate cost; avoiding rework by the calling agent is worth more than the extra tokens"
     },
     "deep": {
       "model": "gemini-4-neon-high",
-      "candidates": ["gemini-*-neon-high", "gemini-*-pro-high", "gemini-*-neon-medium"],
+      "candidates": ["gemini-*-neon-high", "gemini-*-pro-high", "gemini-*-hydrogen-high", "gemini-*-neon-medium"],
       "why": "implementation or hard reasoning: the most capable model with more reasoning effort"
     },
     "argon": {

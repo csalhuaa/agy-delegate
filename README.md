@@ -34,15 +34,20 @@ Requirements: Node.js 22+, git, and [Antigravity CLI](https://antigravity.google
 (`agy` on your PATH).
 
 ```bash
-npm install -g agy-delegate        # the CLI
-agy-delegate init                  # detect the models and quota groups of YOUR plan (uses no quota)
-agy-delegate skill install         # teach your agent when and how to delegate (see below)
-agy-delegate doctor                # check agy, models, permissions, quota and installation
+npm install -g agy-delegate
+agy-delegate setup
 ```
 
-`init` reads `agy models` and `agy /usage` and writes a model policy for your plan (Flash-only plans, Pro plans
-with Neon or Argon, future model versions). Run it again when your plan changes or new models ship; `doctor`
-tells you when a tier is no longer available.
+`setup` does everything in one step, uses no quota and can be re-run safely:
+
+1. `init`: reads `agy models` and `agy /usage` and writes a model policy for **your** plan. On the free plan
+   (Hydrogen + Flash) Hydrogen takes the standard and deep tiers; on Pro, Neon; Flash-only plans use Flash.
+2. `skill install --instructions` for every agent found on the machine (Claude Code, Codex): the skill plus a
+   short "delegate by default" rule in its global instructions (`--no-instructions` to skip the rule).
+3. `doctor`: checks agy, models, permissions, quota and the installation.
+
+Run `agy-delegate init` again when your plan changes or new models ship; `doctor` tells you when a tier is no
+longer available. Each step is also available on its own (below).
 
 ### Agents
 
@@ -146,7 +151,7 @@ agy-delegate quota       # remaining quota per group, with reset times
 agy-delegate stats       # acceptance, rework, time and quota per task kind and model, with insights
 agy-delegate sessions    # open sessions, history size, last activity
 agy-delegate doctor      # setup check (exit 1 on failure)
-agy-delegate prune       # delete old run details (the ledger is kept)
+agy-delegate prune       # delete old run details and close sessions idle for a week (the ledger is kept)
 ```
 
 All of them accept `--json`. Colours are used on a TTY only (`NO_COLOR` and `FORCE_COLOR` are honoured).
@@ -187,6 +192,7 @@ account e-mail; do not share run folders without checking them.
 | `AGY_DELEGATE_CONFIG` | User config directory (default: `%APPDATA%\agy-delegate`, `~/Library/Application Support/agy-delegate`, `$XDG_CONFIG_HOME/agy-delegate`). Files there (`models.json`, `profiles.json`) are deep-merged over the package defaults. |
 | `AGY_DELEGATE_STATE` | State directory (sessions, runs, ledger). |
 | `AGY_DELEGATE_LANG` | `es` for Spanish human output. |
+| `AGY_DELEGATE_SESSION_TTL_DAYS` | Days of inactivity after which an unclosed session is closed automatically (default 7, `0` disables). |
 | `AGY_DELEGATE_SANDBOX` | `0` to request no terminal sandbox (see the caveat in ARCHITECTURE.md). |
 | `AGY_DELEGATE_AGY_CMD` | JSON array overriding the agy command (testing). |
 
@@ -199,11 +205,6 @@ Used daily by the author on Windows with Claude Code (70+ delegated turns, ~83% 
 Windows, macOS and Linux against a simulated agy; real-agy use on macOS and Linux is not yet field-tested. agy's
 log and stream formats are internal and may change between versions: `doctor` warns when your agy version is
 newer than the tested range.
-
-## Related projects
-
-- [sshahzaiib/agy-bridge](https://github.com/sshahzaiib/agy-bridge): a TypeScript bridge exposing Antigravity
-  to other agents. The idea of version-agnostic model patterns and per-task timeouts was inspired by it.
 
 ## Disclaimer
 
