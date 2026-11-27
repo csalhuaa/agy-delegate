@@ -334,7 +334,7 @@ function sessionsData(cfg, repo) {
       return {
         name: s.name, mode: s.mode, isolation: s.isolation ?? 'copy', kind: s.kind ?? null, turns: s.turns, model: s.model,
         conversationId: s.conversationId ?? null, adopted: Boolean(s.adopted), convBytes: db && fs.existsSync(db) ? fs.statSync(db).size : null,
-        updatedAt: s.updatedAt ?? s.createdAt ?? null, inUse: lock ? lock.pid : null, lastRunId: s.lastRunId ?? null, repo: s.repo,
+        updatedAt: s.updatedAt ?? s.createdAt ?? null, inUse: lock && isAlive(lock.pid) ? lock.pid : null, staleLock: Boolean(lock && !isAlive(lock.pid)), lastRunId: s.lastRunId ?? null, repo: s.repo,
       };
     });
 }
@@ -345,7 +345,7 @@ function renderSessions(list, repo) {
     S.bold(s.name), s.mode, s.isolation, s.kind ?? '-', String(s.turns),
     s.convBytes == null ? '-' : (s.convBytes > 15 * 1024 * 1024 ? S.yellow(fmtBytes(s.convBytes)) : fmtBytes(s.convBytes)),
     relTime(s.updatedAt, Date.now(), lang()) ?? '-',
-    s.inUse ? S.yellow(tr(`running (pid ${s.inUse})`, `en curso (pid ${s.inUse})`)) : s.adopted ? tr('adopted', 'adoptada') : '',
+    s.inUse ? S.yellow(tr(`running (pid ${s.inUse})`, `en curso (pid ${s.inUse})`)) : s.staleLock ? S.red(tr('interrupted', 'interrumpida')) : s.adopted ? tr('adopted', 'adoptada') : '',
     S.dim(s.repo),
   ]);
   return table(rows, {
