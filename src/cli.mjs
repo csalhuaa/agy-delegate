@@ -635,7 +635,7 @@ function doctorData(cfg) {
   else {
     for (const g of q.groups.filter((x) => x.allowed)) {
       if (!g.reported) { add('quota', 'warn', g.usageGroup, 'not reported by /usage: its models stay blocked while unreadable'); continue; }
-      const summary = g.windows.map((w) => `${w.window} ${percent(w.remaining)}`).join(', ');
+      const summary = g.windows.map((w) => `${w.window} ${percent(w.remaining)} left`).join(', ');
       add('quota', g.belowThreshold ? 'warn' : 'ok', `${g.usageGroup}: ${summary}`, g.belowThreshold ? 'below threshold: delegation is blocked until it resets' : g.warnings.join('; ') || null);
     }
   }
