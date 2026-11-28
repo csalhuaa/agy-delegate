@@ -151,9 +151,10 @@ main group's quota (the current Google AI Pro plan), `init` merges it and there 
   `.agy-delegate.json` never triggers it.
 - `timeoutSec`: default turn timeout for this repository.
 
-**Tests that hang in the sandbox.** Tests that open local sockets or an event loop (FastAPI/Starlette
-`TestClient`, asyncio on Windows, local servers, browsers) can hang inside agy's terminal sandbox instead of
-failing; the turn then waits until agy stops it. Gemini is told to stop such a test and leave it to you, and when
+**Tests that hang in the sandbox.** agy's terminal sandbox blocks loopback connections: on Windows even Python's
+`socket.socketpair()` waits forever (measured with agy 1.5.18; it runs in 1 s outside the sandbox). Tests that open
+local sockets or an event loop (FastAPI/Starlette `TestClient`, asyncio, local servers, browsers) therefore hang
+instead of failing, whether the workspace is the main checkout or a git worktree; the turn then waits until agy stops it. Gemini is told to stop such a test and leave it to you, and when
 agy stops a turn the report names the commands that never finished. For repositories with this kind of test, set
 `verify` with `autoVerify: true`: the bridge then runs the suite natively right after each write turn (also after a
 timeout), and Gemini is told not to wait on tests that hang:
