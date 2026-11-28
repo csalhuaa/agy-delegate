@@ -162,6 +162,22 @@ function runVerify(command, ws, timeoutSec, env, runDir) {
   };
 }
 
+/**
+ * Commands agy was still waiting on when it stopped the turn. agy reports them in its error, e.g.
+ * `print timeout after 19m45s while the agent was waiting on 1 background task(s); ... terminated <conv>/task-41
+ * (pytest tests/test_api.py, running 14m17s)`. In the sandbox these are usually tests that hang (local sockets).
+ * @param {string} stderr @returns {{ command: string, running: string }[]}
+ */
+export function hungTasks(stderr) {
+  const text = String(stderr ?? '');
+  let msg = text;
+  const m = text.match(/AGY_ERROR:\s*(\{.*\})\s*$/m);
+  if (m) { try { const j = JSON.parse(m[1]); msg = [j.short_error, j.error, j.message].filter((x) => typeof x === 'string').join(' ') || text; } catch { /* keep raw text */ } }
+  const out = [];
+  for (const t of msg.matchAll(/task-\d+ \((.+?), running ([0-9hms.]+)\)/g)) out.push({ command: t[1].trim(), running: t[2] });
+  return out;
+}
+
 /** opts: { action:'start'|'continue', session, repo, task, mode, model, tier, allowFallback, timeoutSec, verify, verifyTimeoutSec, kind, refresh, allowStale, excludes, links, forceTurn, onCancelHook } */
 export async function delegate(cfg, opts) {
   const runId = newRunId();
@@ -339,7 +355,7 @@ export async function delegate(cfg, opts) {
     const prompt = buildPrompt({
       mode, task: opts.task, turn, isolation: session.isolation, omittedCount: session.snapshot?.omitted ?? 0, refreshedFiles,
       adoptedFrom: !direct && session.adopted && turn === 1 ? session.repo : null, verifyFeedback,
-      sandbox: sandboxEnabled(cfg), repoVerify: repoCfg.verify,
+      sandbox: sandboxEnabled(cfg), repoVerify: repoCfg.verify, repoAutoVerify: Boolean(repoCfg.autoVerify),
     });
     if (prompt.length > limits.maxPromptChars) throw new BridgeError('prompt_too_long', `The prompt has ${prompt.length} characters (max ${limits.maxPromptChars}). Put long context in a file in the repository and reference it.`, EXIT.usage);
     const settingsPath = path.join(runDir, 'agy-settings.json');
@@ -428,6 +444,10 @@ export async function delegate(cfg, opts) {
       status = result.finished_reason === 'print_timeout' ? 'timeout' : 'agy_error';
       exitCode = status === 'timeout' ? EXIT.timeout : EXIT.agy; error = `incomplete turn: ${result.finished_reason}`;
     }
+    const hung = status === 'timeout' ? hungTasks(res.stderr) : [];
+    if (hung.length) {
+      warnings.push(`agy stopped while waiting on ${hung.length} command(s) that never finished, probably hung in the sandbox (tests that open local sockets or an event loop do this): ${hung.map((h) => `\`${excerpt(h.command, 160)}\` (${h.running})`).join('; ')}. Run them natively: ${cfg.cliCmd} verify --session ${session.name}${repoCfg.verify ? '' : ' --cmd "<tests>"'}${repoCfg.autoVerify ? '' : '; to have the bridge do it after every write turn, set "verify" and "autoVerify": true in .agy-delegate.json'}`);
+    }
     if (resuming && conversationId && conversationId !== session.conversationId && status === 'completed') {
       status = 'integrity_error'; exitCode = EXIT.integrity; error = `agy answered from a different conversation (${conversationId})`;
     }
@@ -474,7 +494,9 @@ export async function delegate(cfg, opts) {
     /** @type {any} */
     let verifyCmd = null;
     let verifyTree = null;
-    if (verification && mode === 'write' && status === 'completed' && changes.files.length && repoCfg.autoVerify) {
+    // Also after a timeout: the usual cause is a test that hangs in the sandbox, which is exactly what a native
+    // run settles. The code is whatever the turn left, reviewed the same way.
+    if (verification && mode === 'write' && (status === 'completed' || status === 'timeout') && changes.files.length && repoCfg.autoVerify) {
       if (changes.files.some((f) => f.path.replace(/\\/g, '/') === REPO_CONFIG)) {
         warnings.push(`auto-verify skipped: this turn modified ${REPO_CONFIG}`);
       } else {

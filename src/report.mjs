@@ -7,7 +7,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { redact } from './agy.mjs';
 
-export function buildPrompt({ mode, task, turn, isolation = 'direct', omittedCount, refreshedFiles, adoptedFrom, verifyFeedback, sandbox = false, repoVerify = null }) {
+export function buildPrompt({ mode, task, turn, isolation = 'direct', omittedCount, refreshedFiles, adoptedFrom, verifyFeedback, sandbox = false, repoVerify = null, repoAutoVerify = false }) {
   const direct = isolation === 'direct';
   const lines = [
     'You are an engineering agent collaborating with another agent (Claude), which delegated this task to you and will review your report.',
@@ -26,8 +26,8 @@ export function buildPrompt({ mode, task, turn, isolation = 'direct', omittedCou
   ];
   // Usage data: most rework came from tests that never ran because of sandbox limits. Say so up front,
   // so Gemini reports the blocker instead of burning the turn on workarounds.
-  if (sandbox) lines.push('SANDBOX: your terminal commands run in a sandbox with no network access; writing to git-ignored paths (node_modules, dist, build caches) or outside the project may fail. Do not install dependencies or retry such failures: record the exact error in "uncertainties" and mark those tests "not_run"; the reviewer runs them natively.');
-  if (repoVerify && mode === 'write') lines.push(`PROJECT CHECK: the reviewer will run \`${repoVerify}\` after your turn. Run it (or the relevant subset) yourself before finishing when the sandbox allows it, and report it in "tests".`);
+  if (sandbox) lines.push('SANDBOX: your terminal commands run in a sandbox with no network access; writing to git-ignored paths (node_modules, dist, build caches) or outside the project may fail. Do not install dependencies or retry such failures: record the exact error in "uncertainties" and mark those tests "not_run"; the reviewer runs them natively. Some tests HANG here instead of failing: anything that opens local sockets or an event loop (web test clients such as FastAPI/Starlette TestClient, asyncio on Windows, local servers, browsers). Run tests file by file; if one shows no progress for about 3 minutes, stop it and never run it again in this turn (not alone, not combined, not with other flags): mark it "not_run" with "hung in sandbox", keep working on the rest, and finish.');
+  if (repoVerify && mode === 'write') lines.push(`PROJECT CHECK: the reviewer will run \`${repoVerify}\` after your turn. Run it (or the relevant subset) yourself before finishing when the sandbox allows it, and report it in "tests".${repoAutoVerify ? ' It also runs automatically outside the sandbox when your turn ends, so do not wait on tests that hang here.' : ''}`);
   if (adoptedFrom) lines.push(`This conversation continues earlier work that referred to ${adoptedFrom}. That location is not available now: the same repository is in your current directory; use relative paths.`);
   if (omittedCount) lines.push(`${omittedCount} files were omitted from the snapshot (sensitive or too large); list in .agy-delegate/omitted.txt. Do not try to locate them elsewhere.`);
   if (turn > 1) lines.push(`This is follow-up turn ${turn} of the same investigation. Reuse what you already learned; do not redo work.`);

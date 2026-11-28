@@ -1,6 +1,6 @@
 {
   "name": "agy-delegate",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Delegate engineering work from Claude Code or Codex to Antigravity CLI (Gemini), with verified reports, per-turn diffs, safe revert and quota guards.",
   "license": "MIT",
   "author": "csalhuaa",

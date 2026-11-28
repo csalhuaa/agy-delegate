@@ -98,7 +98,9 @@ EOF
 ## Failures (exit codes)
 - ≠ 0: the delegation failed; take over. Do not retry more than once.
 - 3 `permission_denied`: agy denied something destructive or outside the project. Rethink it or do it yourself.
-- 4 timeout: the brief was too big for one turn; split it.
+- 4 timeout: the brief was too big for one turn; split it. If the report says agy was waiting on commands that
+  never finished, those tests hung in the sandbox (local sockets, web test clients): run them with `verify`
+  instead of asking Gemini again, and suggest `verify` + `autoVerify` in `.agy-delegate.json` to the user.
 - 6: the repo or session is busy with another turn; wait, or use `continue` for `conversation_in_use`.
 - 8 integrity (conversation or model not confirmed, code differs from what was verified): do not use the result;
   tell the user.

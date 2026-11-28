@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1 (unreleased)
+
+### Fixed
+- Tests that hang in agy's sandbox (FastAPI/Starlette TestClient, asyncio on Windows, local servers) no longer
+  burn whole turns: Gemini is told to stop such a test after ~3 minutes without progress and never rerun it, the
+  report names the commands agy was still waiting on when it stopped the turn and how to run them natively, and
+  `autoVerify` also runs after a timed-out write turn.
+
 ## 0.2.0 (2026-11-27)
 
 First public-ready version, renamed from `claude-agy-bridge` to `agy-delegate`.

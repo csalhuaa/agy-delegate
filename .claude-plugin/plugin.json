@@ -1,6 +1,6 @@
 {
   "name": "agy-delegate",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Delegate engineering work to Gemini through Antigravity CLI (agy) in the same repository, with verified reports, per-turn diffs, safe revert and quota guards. Requires the agy-delegate CLI (npm i -g agy-delegate).",
   "author": { "name": "csalhuaa" },
   "homepage": "https://github.com/csalhuaa/agy-delegate",
