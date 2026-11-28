@@ -71,13 +71,14 @@ export function detectVerify(root, { platform = process.platform, mainRoot = nul
     || (has('tests') && fs.readdirSync(path.join(root, 'tests')).some((f) => /^test_.*\.py$|_test\.py$/.test(f)));
   if (pytest) {
     const win = platform === 'win32';
-    const exe = win ? path.win32.join('Scripts', 'python.exe') : path.posix.join('bin', 'python');
+    // File checks use the host's separators; the command uses the target platform's.
+    const parts = win ? ['Scripts', 'python.exe'] : ['bin', 'python'];
     const sep = win ? '\\' : '/';
     for (const venv of ['.venv', 'venv']) {
-      if (fs.existsSync(path.join(root, venv, exe))) return { command: `${venv}${sep}${exe} -m pytest -q`, why: `pytest with the ${venv} virtualenv`, absolute: false };
+      if (fs.existsSync(path.join(root, venv, ...parts))) return { command: [venv, ...parts].join(sep) + ' -m pytest -q', why: `pytest with the ${venv} virtualenv`, absolute: false };
     }
     for (const venv of mainRoot ? ['.venv', 'venv'] : []) {
-      const p = path.join(/** @type {string} */ (mainRoot), venv, exe);
+      const p = path.join(/** @type {string} */ (mainRoot), venv, ...parts);
       if (fs.existsSync(p)) return { command: `"${p}" -m pytest -q`, why: `pytest with the main checkout's ${venv} (this is a git worktree)`, absolute: true };
     }
     return { command: 'python -m pytest -q', why: 'pytest (no virtualenv found: uses python from PATH)', absolute: false };
