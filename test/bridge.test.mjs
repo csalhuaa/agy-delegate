@@ -1043,6 +1043,30 @@ describe('.agy-delegate.json, tipos y timeouts por tipo', () => {
     assert.match(fs.readFileSync(path.join(sb.state, 'runs', lastRun(sb).runId, 'prompt.txt'), 'utf8'), /exit 3/);
   });
 
+  // Real agy error (2026-11-27): a turn stopped while a FastAPI TestClient suite hung in the Windows sandbox.
+  const hangErr = `AGY_ERROR: ${JSON.stringify({ short_error: 'print timeout after 19m45s while the agent was waiting on 2 background task(s); the response may be incomplete; terminated d43d5fad/task-85 (pytest -q -m "not gemini" tests/test_api.py, running 14m36s), d43d5fad/task-90 (ruff check backend && pytest tests/test_e2e.py, running 9m02s)', status: 'DEADLINE_EXCEEDED' })}\n`;
+
+  test('timeout while tests hang: the hung commands are named and autoVerify still runs them natively', () => {
+    const sb = sandbox();
+    repoCfg(sb, { verify: pass, autoVerify: true });
+    const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'hang', '--mode', 'write', '--task', 'x'], { ...writeTurn, FAKE_AGY_EXIT_AFTER: '3', FAKE_AGY_STDERR: hangErr });
+    assert.equal(lastRun(sb).status, 'timeout');
+    assert.match(r.out, /waiting on 2 command\(s\) that never finished, probably hung in the sandbox/);
+    assert.match(r.out, /`pytest -q -m "not gemini" tests\/test_api.py` \(14m36s\)/);
+    assert.match(r.out, /`ruff check backend && pytest tests\/test_e2e.py` \(9m02s\)/);
+    assert.match(r.out, /local verify: .* exit 0 ✓ \(auto\)/, 'autoVerify runs after a timeout too');
+    const prompt = fs.readFileSync(path.join(sb.state, 'runs', lastRun(sb).runId, 'prompt.txt'), 'utf8');
+    assert.match(prompt, /Some tests HANG here/);
+    assert.match(prompt, /runs automatically outside the sandbox when your turn ends/);
+  });
+
+  test('timeout while tests hang, without autoVerify: points to verify and to the opt-in', () => {
+    const sb = sandbox();
+    const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'hang2', '--mode', 'write', '--task', 'x'], { ...writeTurn, FAKE_AGY_EXIT_AFTER: '3', FAKE_AGY_STDERR: hangErr });
+    assert.match(r.out, /Run them natively: .* verify --session hang2 --cmd "<tests>"; to have the bridge do it after every write turn, set "verify" and "autoVerify": true/);
+    assert.doesNotMatch(r.out, /local verify/);
+  });
+
   test('autoVerify: no se ejecuta si el turno modificó .agy-delegate.json, ni sin opt-in, ni en lectura', () => {
     const sb = sandbox();
     const marker = path.join(sb.root, 'ran.txt');

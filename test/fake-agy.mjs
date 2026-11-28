@@ -171,3 +171,8 @@ out({
     ...(E.FAKE_AGY_FINISHED ? { finished_reason: E.FAKE_AGY_FINISHED } : {}),
   },
 });
+// agy can print a result and still exit with an error (e.g. a print timeout while waiting on background tasks).
+if (E.FAKE_AGY_EXIT_AFTER) {
+  process.stderr.write(E.FAKE_AGY_STDERR ?? '');
+  process.exit(Number(E.FAKE_AGY_EXIT_AFTER));
+}
