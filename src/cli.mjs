@@ -10,6 +10,7 @@ import { loadConfig, sanitizedEnv, ROOT, defaultStateDir, normalizePath, samePat
 import { buildAgySettings } from './permissions.mjs';
 import { delegate, storeUsage, verifySession, revertRun } from './delegate.mjs';
 import { repoRoot } from './tree.mjs';
+import { loadRepoConfig, detectVerify, REPO_CONFIG } from './repoconfig.mjs';
 import { killTree, isAlive } from './agy.mjs';
 import { queryUsage, quotaCheck, normalizeKind } from './models.mjs';
 import { parseModelList, buildPolicy } from './discover.mjs';
@@ -38,6 +39,7 @@ Agent commands (plain output for Claude Code, Codex or any agent with a shell):
 
 Setup and status (for humans; --json for machines):
   setup     [--agent A] [--no-instructions] [--project [--repo DIR]]  init + skill install + doctor in one step
+  repo-config [--repo DIR] [--verify CMD] [--auto-verify] [--dry-run]  write .agy-delegate.json (test command detected)
   init      [--dry-run] [--force]      detect your plan's models and quota groups (no quota used)
   doctor                               check agy, models, permissions, quota and installation
   quota                                remaining quota per group
@@ -69,6 +71,7 @@ Comandos para el agente (salida plana para Claude Code, Codex o cualquier agente
 
 Configuración y estado (para personas; --json para máquinas):
   setup     [--agent A] [--no-instructions] [--project [--repo DIR]]  init + skill install + doctor en un paso
+  repo-config [--repo DIR] [--verify CMD] [--auto-verify] [--dry-run]  escribe .agy-delegate.json (detecta el comando de pruebas)
   init      [--dry-run] [--force]      detecta los modelos y grupos de cuota de tu plan (sin gastar cuota)
   doctor                               comprueba agy, modelos, permisos, cuota e instalación
   quota                                cuota restante por grupo
@@ -93,7 +96,7 @@ const OPTIONS = {
   refresh: { type: 'boolean' }, 'allow-stale': { type: 'boolean' }, 'force-turn': { type: 'boolean' },
   section: { type: 'string' }, result: { type: 'string' }, note: { type: 'string' }, keep: { type: 'string' }, 'idle-days': { type: 'string' },
   'dry-run': { type: 'boolean' }, 'delete-conv': { type: 'boolean' }, close: { type: 'boolean' }, force: { type: 'boolean' },
-  agent: { type: 'string' }, instructions: { type: 'boolean' }, 'no-instructions': { type: 'boolean' }, project: { type: 'boolean' },
+  agent: { type: 'string' }, instructions: { type: 'boolean' }, 'no-instructions': { type: 'boolean' }, project: { type: 'boolean' }, 'auto-verify': { type: 'boolean' },
   json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
 };
 
@@ -663,6 +666,38 @@ function skill(cfg, action, { agent = 'claude', instructions = false, project = 
   return L.join('\n');
 }
 
+// ---------------------------------------------------------------------------------------- repo-config
+
+/**
+ * Writes (or updates) `.agy-delegate.json` for a repository: the test command, detected from the project's files
+ * unless given, and optionally autoVerify. Keys already in the file are kept.
+ * @param {{ repo?: string, verify?: string, autoVerify?: boolean, dryRun?: boolean }} o
+ */
+function repoConfigCmd({ repo = '.', verify, autoVerify = false, dryRun = false }) {
+  const dir = path.resolve(repo);
+  if (!fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) throw new BridgeError('usage', `--repo: ${dir} is not a directory`, EXIT.usage);
+  const root = repoRoot(dir) ?? dir;
+  // A git worktree has no virtualenv of its own: look in the main checkout too.
+  const common = spawnSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: root, encoding: 'utf8', windowsHide: true });
+  const mainRoot = common.status === 0 ? path.dirname(common.stdout.trim()) : null;
+  const current = loadRepoConfig(root); // validates an existing file before touching it
+  const file = path.join(root, REPO_CONFIG);
+  const existing = current.file ? readJson(file) : {};
+  const detected = verify ? null : detectVerify(root, { mainRoot: mainRoot && !samePath(mainRoot, root) ? mainRoot : null });
+  const command = verify?.trim() || detected?.command || existing.verify;
+  if (!command) throw new BridgeError('usage', `Could not detect this project's test command in ${root}. Pass it: agy-delegate repo-config --verify "<command>"`, EXIT.usage);
+  const out = { ...existing, verify: command, ...(autoVerify ? { autoVerify: true } : {}) };
+  const L = [S.bold(file), JSON.stringify(out, null, 2), ''];
+  L.push(`  verify: ${verify ? tr('given with --verify', 'indicado con --verify') : detected ? tr(`detected (${detected.why})`, `detectado (${detected.why})`) : tr('kept from the file', 'se mantiene el del archivo')}`);
+  if (detected?.absolute) L.push(`  ${S.warn(tr('the command uses an absolute path on this machine: keep the file out of git, or change it before committing', 'el comando usa una ruta absoluta de esta máquina: no subas el archivo a git, o cámbialo antes'))}`);
+  if (out.autoVerify) L.push(`  ${S.warn(tr('autoVerify runs the code Gemini just wrote natively, outside the sandbox, before you review it', 'autoVerify ejecuta el código que acaba de escribir Gemini de forma nativa, fuera del sandbox, antes de que lo revises'))}`);
+  else L.push(S.dim(tr('  Tests that hang in agy\'s sandbox (local sockets, web test clients): add --auto-verify so the bridge runs them natively after each write turn.', '  Pruebas que se cuelgan en el sandbox de agy (sockets locales, clientes web de prueba): añade --auto-verify para que el puente las ejecute de forma nativa tras cada turno de escritura.')));
+  L.push(S.dim(tr(`  Check it: run the command once yourself (or agy-delegate verify --session NAME after a turn).`, `  Compruébalo: ejecuta el comando una vez tú mismo (o agy-delegate verify --session NOMBRE tras un turno).`)));
+  if (dryRun) return `${L.join('\n')}\n${S.dim(tr('--dry-run: nothing written', '--dry-run: no se escribió nada'))}`;
+  fs.writeFileSync(file, `${JSON.stringify(out, null, 2)}\n`);
+  return `${L.join('\n')}\n${S.ok(tr(`Written: ${file}`, `Escrito: ${file}`))}`;
+}
+
 // --------------------------------------------------------------------------------------------- setup
 
 /**
@@ -855,6 +890,7 @@ export async function main(argv) {
       print(values, checks, renderDoctor);
       return checks.some((c) => c.status === 'fail') ? EXIT.failed : EXIT.ok;
     }
+    case 'repo-config': console.log(repoConfigCmd({ repo: values.repo, verify: values.verify, autoVerify: Boolean(values['auto-verify']), dryRun: Boolean(values['dry-run']) })); return EXIT.ok;
     case 'setup': {
       const r = setup(cfg, { agent: values.agent, instructions: !values['no-instructions'], project: values.project ? path.resolve(values.repo ?? '.') : null });
       console.log(r.text);

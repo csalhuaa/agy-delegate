@@ -45,3 +45,44 @@ export function loadRepoConfig(root) {
     timeoutSec: posNum('timeoutSec'),
   };
 }
+
+/**
+ * Guesses the project's test command from its files, for `repo-config`. Returns null when nothing is recognized.
+ * Python uses the virtualenv's interpreter when there is one: in the repository, or (for a git worktree, which has
+ * no copy of it) in the main checkout `mainRoot`. Commands run through the platform shell (cmd.exe on Windows,
+ * which does not accept a relative path written with "/"), so paths are written natively.
+ * @param {string} root @param {{ platform?: string, mainRoot?: string | null }} [o]
+ * @returns {{ command: string, why: string, absolute: boolean } | null}
+ */
+export function detectVerify(root, { platform = process.platform, mainRoot = null } = {}) {
+  const has = (/** @type {string} */ f) => fs.existsSync(path.join(root, f));
+  const read = (/** @type {string} */ f) => { try { return fs.readFileSync(path.join(root, f), 'utf8'); } catch { return ''; } };
+  if (has('package.json')) {
+    let pkg = {};
+    try { pkg = JSON.parse(read('package.json')); } catch { /* not JSON */ }
+    const test = /** @type {any} */ (pkg).scripts?.test;
+    if (typeof test === 'string' && test.trim() && !/no test specified/i.test(test)) {
+      const pm = has('pnpm-lock.yaml') ? 'pnpm' : has('yarn.lock') ? 'yarn' : (has('bun.lockb') || has('bun.lock')) ? 'bun' : 'npm';
+      return { command: `${pm} test`, why: `package.json "test" script (${pm})`, absolute: false };
+    }
+  }
+  const pyproject = read('pyproject.toml');
+  const pytest = /\[tool\.pytest/.test(pyproject) || has('pytest.ini') || has('conftest.py') || /\[tool:pytest\]/.test(read('setup.cfg'))
+    || (has('tests') && fs.readdirSync(path.join(root, 'tests')).some((f) => /^test_.*\.py$|_test\.py$/.test(f)));
+  if (pytest) {
+    const win = platform === 'win32';
+    const exe = win ? path.win32.join('Scripts', 'python.exe') : path.posix.join('bin', 'python');
+    const sep = win ? '\\' : '/';
+    for (const venv of ['.venv', 'venv']) {
+      if (fs.existsSync(path.join(root, venv, exe))) return { command: `${venv}${sep}${exe} -m pytest -q`, why: `pytest with the ${venv} virtualenv`, absolute: false };
+    }
+    for (const venv of mainRoot ? ['.venv', 'venv'] : []) {
+      const p = path.join(/** @type {string} */ (mainRoot), venv, exe);
+      if (fs.existsSync(p)) return { command: `"${p}" -m pytest -q`, why: `pytest with the main checkout's ${venv} (this is a git worktree)`, absolute: true };
+    }
+    return { command: 'python -m pytest -q', why: 'pytest (no virtualenv found: uses python from PATH)', absolute: false };
+  }
+  if (has('go.mod')) return { command: 'go test ./...', why: 'go.mod', absolute: false };
+  if (has('Cargo.toml')) return { command: 'cargo test', why: 'Cargo.toml', absolute: false };
+  return null;
+}

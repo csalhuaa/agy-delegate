@@ -2,6 +2,10 @@
 
 ## 0.2.1 (unreleased)
 
+### Added
+- `repo-config`: writes `.agy-delegate.json`, detecting the test command (npm/pnpm/yarn/bun, pytest with the
+  virtualenv, also from a git worktree, go, cargo) or taking `--verify`; `--auto-verify`, `--dry-run`.
+
 ### Fixed
 - Tests that hang in agy's sandbox (FastAPI/Starlette TestClient, asyncio on Windows, local servers) no longer
   burn whole turns: Gemini is told to stop such a test after ~3 minutes without progress and never rerun it, the
