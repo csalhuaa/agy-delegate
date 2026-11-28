@@ -6,7 +6,7 @@ import path from 'node:path';
 import { colorEnabled, makeStyle, stripAnsi, table, bar, duration, relTime, percent, fmtBytes } from '../src/fmt.mjs';
 import { lang } from '../src/i18n.mjs';
 import { normalizeKind } from '../src/models.mjs';
-import { loadRepoConfig } from '../src/repoconfig.mjs';
+import { loadRepoConfig, detectVerify } from '../src/repoconfig.mjs';
 import { readJson } from '../src/store.mjs';
 
 const policy = readJson(new URL('../config/models.json', import.meta.url));
@@ -85,4 +85,25 @@ test('loadRepoConfig: valores por defecto, autoVerify requiere verify y validaci
     fs.writeFileSync(f, bad);
     assert.throws(() => loadRepoConfig(dir), (e) => e.code === 'bad_repo_config', bad);
   }
+});
+
+test('detectVerify: node (package manager by lockfile), python (venv, worktree, PATH), go, rust, nothing', () => {
+  const mk = (files) => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'agyd-dv-'));
+    for (const [rel, body] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(d, rel)), { recursive: true }); fs.writeFileSync(path.join(d, rel), body); }
+    return d;
+  };
+  assert.equal(detectVerify(mk({ 'package.json': '{"scripts":{"test":"vitest run"}}' })).command, 'npm test');
+  assert.equal(detectVerify(mk({ 'package.json': '{"scripts":{"test":"vitest run"}}', 'pnpm-lock.yaml': '' })).command, 'pnpm test');
+  assert.equal(detectVerify(mk({ 'package.json': '{"scripts":{"test":"echo Error: no test specified && exit 1"}}' })), null);
+  const py = mk({ 'pyproject.toml': '[tool.pytest.ini_options]\n', '.venv/Scripts/python.exe': '', '.venv/bin/python': '' });
+  assert.equal(detectVerify(py, { platform: 'win32' }).command, '.venv\\Scripts\\python.exe -m pytest -q', 'cmd.exe needs backslashes');
+  assert.equal(detectVerify(py, { platform: 'linux' }).command, '.venv/bin/python -m pytest -q');
+  const main = mk({ '.venv/Scripts/python.exe': '', '.venv/bin/python': '' });
+  const wt = detectVerify(mk({ 'tests/test_a.py': '' }), { platform: process.platform, mainRoot: main });
+  assert.ok(wt.absolute && wt.command.startsWith(`"${main}`), wt.command);
+  assert.equal(detectVerify(mk({ 'pytest.ini': '' })).command, 'python -m pytest -q');
+  assert.equal(detectVerify(mk({ 'go.mod': 'module x' })).command, 'go test ./...');
+  assert.equal(detectVerify(mk({ 'Cargo.toml': '' })).command, 'cargo test');
+  assert.equal(detectVerify(mk({ 'README.md': '' })), null);
 });

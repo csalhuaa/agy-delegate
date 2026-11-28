@@ -446,7 +446,7 @@ export async function delegate(cfg, opts) {
     }
     const hung = status === 'timeout' ? hungTasks(res.stderr) : [];
     if (hung.length) {
-      warnings.push(`agy stopped while waiting on ${hung.length} command(s) that never finished, probably hung in the sandbox (tests that open local sockets or an event loop do this): ${hung.map((h) => `\`${excerpt(h.command, 160)}\` (${h.running})`).join('; ')}. Run them natively: ${cfg.cliCmd} verify --session ${session.name}${repoCfg.verify ? '' : ' --cmd "<tests>"'}${repoCfg.autoVerify ? '' : '; to have the bridge do it after every write turn, set "verify" and "autoVerify": true in .agy-delegate.json'}`);
+      warnings.push(`agy stopped while waiting on ${hung.length} command(s) that never finished, probably hung in the sandbox (tests that open local sockets or an event loop do this): ${hung.map((h) => `\`${excerpt(h.command, 160)}\` (${h.running})`).join('; ')}. Run them natively: ${cfg.cliCmd} verify --session ${session.name}${repoCfg.verify ? '' : ' --cmd "<tests>"'}${repoCfg.autoVerify ? '' : `; to have the bridge do it after every write turn: ${cfg.cliCmd} repo-config --repo "${session.root}" --auto-verify`}`);
     }
     if (resuming && conversationId && conversationId !== session.conversationId && status === 'completed') {
       status = 'integrity_error'; exitCode = EXIT.integrity; error = `agy answered from a different conversation (${conversationId})`;

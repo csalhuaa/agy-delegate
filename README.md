@@ -135,6 +135,11 @@ main group's quota (the current Google AI Pro plan), `init` merges it and there 
 
 ### Per-repository settings: `.agy-delegate.json`
 
+`agy-delegate repo-config [--repo DIR] [--auto-verify]` writes this file for you: it detects the test command
+(`npm`/`pnpm`/`yarn`/`bun test`, pytest with the project's virtualenv, also the main checkout's one from a git
+worktree, `go test`, `cargo test`), or takes `--verify "<command>"`, and keeps the keys already in the file.
+`--dry-run` shows the result without writing it.
+
 ```json
 {
   "verify": "npm test",
@@ -159,8 +164,8 @@ agy stops a turn the report names the commands that never finished. For reposito
 `verify` with `autoVerify: true`: the bridge then runs the suite natively right after each write turn (also after a
 timeout), and Gemini is told not to wait on tests that hang:
 
-```json
-{ "verify": "pytest -q", "autoVerify": true }
+```bash
+agy-delegate repo-config --auto-verify        # or: --verify "<your test command>" --auto-verify
 ```
 
 ## Commands for humans

@@ -1060,10 +1060,45 @@ describe('.agy-delegate.json, tipos y timeouts por tipo', () => {
     assert.match(prompt, /runs automatically outside the sandbox when your turn ends/);
   });
 
+  test('repo-config: detects the test command, keeps existing keys, handles worktrees and dry-run', () => {
+    const sb = sandbox();
+    const file = path.join(sb.repo, '.agy-delegate.json');
+    assert.equal(cli(sb, ['repo-config', '--repo', sb.repo]).code, 2, 'nothing to detect: asks for --verify');
+    fs.writeFileSync(path.join(sb.repo, 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }));
+    const dry = cli(sb, ['repo-config', '--repo', sb.repo, '--dry-run']);
+    assert.equal(dry.code, 0, dry.err);
+    assert.match(dry.out, /"verify": "npm test"/);
+    assert.ok(!fs.existsSync(file));
+    repoCfg(sb, { timeoutSec: 900 });
+    const w = cli(sb, ['repo-config', '--repo', sb.repo, '--auto-verify']);
+    assert.equal(w.code, 0, w.err);
+    assert.match(w.out, /autoVerify runs the code Gemini just wrote natively/);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { timeoutSec: 900, verify: 'npm test', autoVerify: true });
+    assert.equal(cli(sb, ['repo-config', '--repo', sb.repo, '--verify', 'make check']).code, 0);
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).verify, 'make check');
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).autoVerify, true, 'not passing --auto-verify keeps it');
+
+    // A git worktree of a Python project uses the main checkout's virtualenv (absolute path, with a warning).
+    const exe = process.platform === 'win32' ? ['Scripts', 'python.exe'] : ['bin', 'python'];
+    fs.mkdirSync(path.join(sb.repo, '.venv', exe[0]), { recursive: true });
+    fs.writeFileSync(path.join(sb.repo, '.venv', ...exe), '');
+    fs.mkdirSync(path.join(sb.repo, 'tests'), { recursive: true });
+    fs.writeFileSync(path.join(sb.repo, 'tests', 'test_x.py'), '');
+    fs.rmSync(path.join(sb.repo, 'package.json'));
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'add', 'tests'], { cwd: sb.repo, stdio: 'ignore' });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'tests'], { cwd: sb.repo, stdio: 'ignore' });
+    const wtDir = path.join(sb.root, 'wt');
+    execFileSync('git', ['worktree', 'add', '-q', wtDir], { cwd: sb.repo, stdio: 'ignore' });
+    const r = cli(sb, ['repo-config', '--repo', wtDir, '--dry-run']);
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /main checkout's \.venv \(this is a git worktree\)/);
+    assert.match(r.out, /absolute path on this machine/);
+  });
+
   test('timeout while tests hang, without autoVerify: points to verify and to the opt-in', () => {
     const sb = sandbox();
     const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'hang2', '--mode', 'write', '--task', 'x'], { ...writeTurn, FAKE_AGY_EXIT_AFTER: '3', FAKE_AGY_STDERR: hangErr });
-    assert.match(r.out, /Run them natively: .* verify --session hang2 --cmd "<tests>"; to have the bridge do it after every write turn, set "verify" and "autoVerify": true/);
+    assert.match(r.out, /Run them natively: .* verify --session hang2 --cmd "<tests>"; to have the bridge do it after every write turn: .* repo-config --repo ".*" --auto-verify/);
     assert.doesNotMatch(r.out, /local verify/);
   });
 
