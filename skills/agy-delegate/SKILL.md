@@ -59,11 +59,16 @@ EOF
 ```
 - Always pass the brief with `--task-file -` and a quoted heredoc (shells may rewrite text starting with `/`).
 - `--kind` picks the model tier from the user's policy (`$B init` adapts it to their plan):
-  `explore`, `bug-hunt`, `debug`, `review`, `tests` → standard · `impl`, `architecture` → deep ·
+  `explore`, `bug-hunt`, `debug`, `review`, `tests`, `impl` → standard · `architecture` → deep ·
   `logs`, `inventory`, `docs` → light. Aliases such as `implement` or `investigate` are normalized.
 - `--mode read` (default) to investigate; `--mode write` to implement, refactor or write tests.
-- `--tier deep` when the difficulty calls for it. A separate-quota fallback (e.g. Argon) only with `--tier` or
-  `--allow-fallback` when the user authorized it. Never Claude or GPT models through agy.
+- `--tier deep` (about 2-3x the quota per turn) only for architecture or when a standard turn already failed on
+  a genuinely hard problem. A separate-quota fallback (e.g. Argon) only with `--tier` or `--allow-fallback` when
+  the user authorized it.
+- One feature or module (with its tests) per turn; split plans that span several features. At most
+  `quota.maxConcurrent` turns (3 by default) run at once.
+- Every report has a `quota pace:` line (`surplus` / `on-pace` / `behind`, from the quota left against the time to
+  each reset): delegate more on surplus; when behind, prefer fewer, larger turns and keep small tasks yourself. Never Claude or GPT models through agy.
 - Turns take minutes (implementation: median ~14 min). Run them in the background when your harness allows it;
   the per-kind default timeout already covers typical turns. Do not edit that repo until the turn ends.
 - Follow-up in the same conversation: `$B continue --session <name> --task-file - <<'EOF' … EOF`.

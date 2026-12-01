@@ -65,6 +65,8 @@ export function queryUsage({ agyCmd, env, cwd, model, settingsPath }) {
   const ms = Math.round(performance.now() - started);
   try {
     const j = JSON.parse(r.stdout);
+    // agy refuses an unknown model before running anything (e.g. a family the plan dropped after an update).
+    if (/invalid model selection|not recognized as a known model/i.test(j.error ?? '')) return { ok: false, ms, error: `model "${model}" is not available in your plan (run "agy-delegate init" to refresh the tiers)` };
     // Defensa: si agy hubiera tratado "/usage" como prompt, habría gastado tokens; se marca como error.
     if (j.command?.name !== 'usage' || (j.usage?.total_tokens ?? 0) !== 0) return { ok: false, ms, error: 'unexpected /usage answer (was it run as a prompt?)' };
     const groups = {};
@@ -94,7 +96,31 @@ export function quotaCheck(policy, group, usage, now = Date.now()) {
     }
   }
   const summary = Object.entries(buckets).map(([w, b]) => `${w} ${pct(b.remaining)}`).join(', ');
-  return { ok: blocked.length === 0, blocked, warnings, summary };
+  return { ok: blocked.length === 0, blocked, warnings, summary, pace: quotaPace(policy, buckets, now) };
+}
+
+const WINDOW_MS = { weekly: WEEK_MS, '5h': 5 * 3600 * 1000 };
+
+/**
+ * Spending pace per window: remaining quota against the share of the window still ahead. "surplus" means quota
+ * that will be lost at the reset if it is not used; "behind" means spending faster than the window lasts.
+ * Advisory only (never blocks): the hard stop is quota.minRemaining. Overall: behind if any window is behind,
+ * surplus if the weekly window (the one tied to the plan) is, else on-pace.
+ */
+export function quotaPace(policy, buckets, now = Date.now()) {
+  const slack = policy.quota?.paceSlack ?? 0.15;
+  const windows = Object.entries(buckets ?? {}).filter(([w]) => WINDOW_MS[w]).map(([window, b]) => {
+    // An unused window reports no future reset (e.g. 1970): nothing spent, the whole window ahead.
+    const left = Date.parse(b.reset) - now;
+    const ahead = left > 0 ? Math.min(1, left / WINDOW_MS[window]) : 1;
+    const diff = b.remaining - ahead;
+    return { window, remaining: b.remaining, ahead, status: diff > slack ? 'surplus' : diff < -slack ? 'behind' : 'on-pace' };
+  });
+  if (!windows.length) return null;
+  const overall = windows.some((w) => w.status === 'behind') ? 'behind'
+    : windows.find((w) => w.window === 'weekly')?.status === 'surplus' ? 'surplus' : 'on-pace';
+  const text = `${overall} (${windows.map((w) => `${w.window} ${pct(w.remaining)} left, ${pct(w.ahead)} of window ahead`).join('; ')})`;
+  return { overall, windows, text };
 }
 
 export const pct = (f) => `${(f * 100).toFixed(f < 0.995 && f > 0.005 ? 0 : 1).replace(/\.0$/, '')}%`;

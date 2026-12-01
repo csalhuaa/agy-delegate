@@ -12,7 +12,7 @@ import { buildPrompt, extractReport, verifyReport, renderCompact } from './repor
 import { selectModel, normalizeKind, labelFamily, queryUsage, quotaCheck, quotaDelta, QUOTA_ERROR_RE } from './models.mjs';
 import { loadRepoConfig, REPO_CONFIG } from './repoconfig.mjs';
 import {
-  BridgeError, EXIT, UUID_RE, checkName, loadSession, saveSession, acquireLock, newRunId, appendLedger, writeJsonAtomic,
+  BridgeError, EXIT, UUID_RE, checkName, loadSession, saveSession, acquireLock, activeTurns, newRunId, appendLedger, writeJsonAtomic,
 } from './store.mjs';
 
 function makeGuard({ expectedPermission, expectedConversation, ws, policy, expectedGroup }) {
@@ -198,6 +198,12 @@ export async function delegate(cfg, opts) {
     const mode = existing?.mode ?? opts.mode ?? 'read';
     if (!['read', 'write'].includes(mode)) throw new BridgeError('bad_mode', `Invalid mode: ${mode} (read|write)`, EXIT.usage);
     if (existing && opts.mode && opts.mode !== existing.mode) throw new BridgeError('mode_change', `The session is in ${existing.mode} mode; it cannot switch to ${opts.mode}. Start a new session.`, EXIT.usage);
+    // Parallel turns drain the 5-hour window at once (and their quota deltas overlap): cap them.
+    const maxConcurrent = cfg.models.quota?.maxConcurrent ?? 0;
+    if (maxConcurrent > 0) {
+      const others = activeTurns(cfg, name);
+      if (others.length >= maxConcurrent) throw new BridgeError('too_many_turns', `${others.length} agy turn(s) already running (${others.join(', ')}); the limit is ${maxConcurrent} at once. Wait for one to finish, or raise quota.maxConcurrent in your models.json.`, EXIT.conflict);
+    }
     // Canonical kind ("implement" → "impl") so the ledger and stats stay consistent.
     const kindInfo = normalizeKind(cfg.models, opts.kind ?? existing?.kind);
     const kind = kindInfo.kind;

@@ -27,24 +27,25 @@
       ]
     }
   },
-  "_hydrogen": "gemini-4-hydrogen-* is the standard/deep model on plans without Neon (e.g. the free plan: Hydrogen + Flash). Where Neon exists it is used with --model only (bulky tasks where half the cost per token matters more than quality).",
+  "_hydrogen": "gemini-4-hydrogen-* costs half of Neon per token: it is the light tier when the plan has no Flash, and the standard/deep model on plans without Neon (e.g. the free plan).",
+  "_carbon": "gemini-4-carbon-* is never a tier candidate: since December 2026 it costs more per token than Neon (in: $4 vs $3, out: $20 vs $15 per 1M). Use it only with an explicit --model.",
   "_excluded": "Orchestrator (gemini-pro-orchestrator-*) is excluded: it splits work across subagents and models, so its cost and effective model are less predictable and verifiable.",
   "_candidates": "`agy-delegate init` resolves each tier to the first candidate available in your plan ('*' = version, the highest wins) and writes the result to your user config. 'model' is the default without init. fallbackOnly: a separate-quota tier used only explicitly or as an authorized fallback.",
   "tiers": {
     "light": {
       "model": "gemini-3.8-flash-high",
-      "candidates": ["gemini-*-flash-high", "gemini-*-flash-medium"],
+      "candidates": ["gemini-*-flash-high", "gemini-*-flash-medium", "gemini-*-hydrogen-medium"],
       "why": "mechanical, high-volume work (inventories, logs, finding usages): the cheapest model per token in the main group"
     },
     "standard": {
       "model": "gemini-4-neon-medium",
       "candidates": ["gemini-*-neon-medium", "gemini-*-pro-medium", "gemini-*-hydrogen-medium", "gemini-*-flash-high"],
-      "why": "investigation, debugging and tests: the most capable model of the main group at moderate cost; avoiding rework by the calling agent is worth more than the extra tokens"
+      "why": "investigation, debugging, tests and implementation: the most capable model of the main group at moderate cost; avoiding rework by the calling agent is worth more than the extra tokens"
     },
     "deep": {
       "model": "gemini-4-neon-high",
       "candidates": ["gemini-*-neon-high", "gemini-*-pro-high", "gemini-*-hydrogen-high", "gemini-*-neon-medium"],
-      "why": "implementation or hard reasoning: the most capable model with more reasoning effort"
+      "why": "architecture or hard reasoning: the most capable model with more reasoning effort (about 2-3x the quota of standard per run; use --tier deep for an implementation that needs it)"
     },
     "argon": {
       "model": "gemini-4-argon-medium",
@@ -62,7 +63,7 @@
     "review": "standard",
     "debug": "standard",
     "tests": "standard",
-    "impl": "deep",
+    "impl": "standard",
     "architecture": "deep"
   },
   "kindAliases": {
@@ -74,11 +75,15 @@
     "arch": "architecture", "design": "architecture", "audit": "review"
   },
   "readOnlyKinds": ["explore", "bug-hunt", "review", "logs", "inventory"],
-  "defaults": { "read": "standard", "write": "deep" },
+  "defaults": { "read": "standard", "write": "standard" },
   "fallback": { "gemini": "argon" },
   "quota": {
     "check": true,
     "cacheSec": 600,
-    "minRemaining": { "weekly": 0.1, "5h": 0.05 }
+    "minRemaining": { "weekly": 0.1, "5h": 0.05 },
+    "_maxConcurrent": "Maximum agy turns running at once across all sessions and repositories (parallel turns drain the 5-hour window and their quota deltas overlap). 0 = no limit.",
+    "maxConcurrent": 3,
+    "_paceSlack": "Pace (advisory, shown in every report and in 'quota'): quota left minus the share of the window still ahead. Above +paceSlack reads 'surplus' (quota that will be lost at the reset), below -paceSlack 'behind'.",
+    "paceSlack": 0.15
   }
 }

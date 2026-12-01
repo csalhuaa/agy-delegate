@@ -43,7 +43,7 @@ Setup and status (for humans; --json for machines):
   init      [--dry-run] [--force]      detect your plan's models and quota groups (no quota used)
   doctor                               check agy, models, permissions, quota and installation
   quota                                remaining quota per group
-  stats                                acceptance, rework, time and quota per task kind and model
+  stats     [--by model|kind]          acceptance, rework, time and quota per model+effort (or per task kind)
   sessions  [--repo DIR]               open sessions
   skill     install|uninstall|status [--agent claude|codex|all] [--instructions] [--project [--repo DIR]]
   prune     [--keep N] [--idle-days N] [--dry-run] · cancel --session NAME · drop --session NAME [--delete-conv]
@@ -75,7 +75,7 @@ Configuración y estado (para personas; --json para máquinas):
   init      [--dry-run] [--force]      detecta los modelos y grupos de cuota de tu plan (sin gastar cuota)
   doctor                               comprueba agy, modelos, permisos, cuota e instalación
   quota                                cuota restante por grupo
-  stats                                aceptación, retrabajo, tiempo y cuota por tipo de tarea y modelo
+  stats     [--by model|kind]          aceptación, retrabajo, tiempo y cuota por modelo+effort (o por tipo de tarea)
   sessions  [--repo DIR]               sesiones abiertas
   skill     install|uninstall|status [--agent claude|codex|all] [--instructions] [--project [--repo DIR]]
   prune     [--keep N] [--idle-days N] [--dry-run] · cancel --session NOMBRE · drop --session NOMBRE [--delete-conv]
@@ -97,7 +97,7 @@ const OPTIONS = {
   section: { type: 'string' }, result: { type: 'string' }, note: { type: 'string' }, keep: { type: 'string' }, 'idle-days': { type: 'string' },
   'dry-run': { type: 'boolean' }, 'delete-conv': { type: 'boolean' }, close: { type: 'boolean' }, force: { type: 'boolean' },
   agent: { type: 'string' }, instructions: { type: 'boolean' }, 'no-instructions': { type: 'boolean' }, project: { type: 'boolean' }, 'auto-verify': { type: 'boolean' },
-  json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
+  by: { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
 };
 
 const num = (v, name) => {
@@ -147,14 +147,20 @@ export function statsData(cfg) {
   const entries = readLedger(cfg);
   const outcomes = new Map(entries.filter((e) => e.type === 'outcome').map((e) => [e.runId, e.result]));
   const runs = entries.filter((e) => e.type === 'run');
+  // The model the log confirmed, effort variant included ("Gemini 4 Neon (High)").
+  const modelOf = (r) => r.modelActual ?? (r.modelVerified && r.modelLabels?.length ? [...new Set(r.modelLabels)].join(', ') : null) ?? r.model;
+  const byKind = aggregate(runs, outcomes, (r) => ({ kind: normalizeKind(cfg.models, r.kind).kind ?? '-', mode: r.mode, model: modelOf(r) }));
+  const byModel = aggregate(runs, outcomes, (r) => ({ model: modelOf(r) }));
+  return summarize(runs, byKind, byModel);
+}
+
+/** Aggregates runs by the fields `keyOf` returns: acceptance, rework, timeouts, median time and quota. */
+function aggregate(runs, outcomes, keyOf) {
   const groups = new Map();
   for (const r of runs) {
-    // Group by canonical kind and by the model the log confirmed (variant included).
-    const kind = normalizeKind(cfg.models, r.kind).kind ?? '-';
-    const confirmed = r.modelActual ?? (r.modelVerified && r.modelLabels?.length ? [...new Set(r.modelLabels)].join(', ') : null);
-    const model = confirmed ?? r.model;
-    const k = `${kind}\u0000${r.mode}\u0000${model}`;
-    const g = groups.get(k) ?? { kind, mode: r.mode, model, runs: 0, completed: 0, timeouts: 0, verdicts: {}, accepted: 0, rework: 0, rejected: 0, pending: 0, wall: [], quota: [] };
+    const key = keyOf(r);
+    const k = Object.values(key).join('\u0000');
+    const g = groups.get(k) ?? { ...key, runs: 0, completed: 0, timeouts: 0, verdicts: {}, accepted: 0, rework: 0, rejected: 0, pending: 0, wall: [], quota: [] };
     const qd = r.quotaDelta?.['5h'] ?? r.quotaDelta?.weekly;
     if (qd != null) g.quota.push(qd);
     g.runs++;
@@ -166,7 +172,7 @@ export function statsData(cfg) {
     g.wall.push(r.wallMs);
     groups.set(k, g);
   }
-  const list = [...groups.values()].map((g) => {
+  return [...groups.values()].map((g) => {
     const decided = g.accepted + g.rework + g.rejected;
     return {
       ...g, wall: undefined, quota: undefined, decided,
@@ -174,6 +180,9 @@ export function statsData(cfg) {
       medianMs: median(g.wall), medianQuota: median(g.quota), maxQuota: g.quota.length ? Math.max(...g.quota) : null,
     };
   }).sort((a, b) => b.runs - a.runs);
+}
+
+function summarize(runs, list, byModel) {
   const decided = list.reduce((s, g) => s + g.decided, 0);
   const accepted = list.reduce((s, g) => s + g.accepted, 0);
   const pending = list.reduce((s, g) => s + g.pending, 0);
@@ -188,11 +197,11 @@ export function statsData(cfg) {
   if (unverified) insights.push({ type: 'unverified', count: unverified });
   return {
     runs: runs.length, decided, accepted, pending, acceptance: decided ? accepted / decided : null,
-    medianMs: median(runs.map((r) => r.wallMs)), lastRun: lastTs, groups: list, insights,
+    medianMs: median(runs.map((r) => r.wallMs)), lastRun: lastTs, groups: list, byModel, insights,
   };
 }
 
-function renderStats(d) {
+function renderStats(d, by = 'model') {
   if (!d.runs) return tr('No runs recorded yet. Delegate a task with `agy-delegate start`.', 'Aún no hay ejecuciones. Delega una tarea con `agy-delegate start`.');
   const L = [];
   const head = [
@@ -204,19 +213,20 @@ function renderStats(d) {
   const last = relTime(d.lastRun, Date.now(), lang());
   if (last) head.push(`${tr('last', 'última')} ${last}`);
   L.push(head.join(S.dim(' · ')), '');
-  const rows = d.groups.map((g) => [
-    g.kind, g.mode, g.model, String(g.runs),
+  const byKind = by === 'kind';
+  const rows = (byKind ? d.groups : d.byModel).map((g) => [
+    ...(byKind ? [g.kind, g.mode] : []), g.model, String(g.runs),
     g.acceptance == null ? S.dim('-') : (g.acceptance >= 0.75 ? S.green : g.acceptance >= 0.5 ? S.yellow : S.red)(percent(g.acceptance)),
     `${g.accepted}/${g.rework}/${g.rejected}${g.pending ? S.dim(` +${g.pending}`) : ''}`,
     duration(g.medianMs),
     g.medianQuota == null ? '-' : `${(g.medianQuota * 100).toFixed(1)} pp`,
   ]);
   L.push(table(rows, {
-    head: [tr('KIND', 'TIPO'), tr('MODE', 'MODO'), tr('MODEL', 'MODELO'), tr('RUNS', 'EJEC'), tr('ACCEPT', 'ACEPT'), tr('OK/REWORK/REJ', 'OK/RETRAB/RECH'), tr('MEDIAN', 'MEDIANA'), tr('QUOTA', 'CUOTA')],
-    align: ['l', 'l', 'l', 'r', 'r', 'r', 'r', 'r'], indent: '  ',
+    head: [...(byKind ? [tr('KIND', 'TIPO'), tr('MODE', 'MODO')] : []), tr('MODEL', 'MODELO'), tr('RUNS', 'EJEC'), tr('ACCEPT', 'ACEPT'), tr('OK/REWORK/REJ', 'OK/RETRAB/RECH'), tr('MEDIAN', 'MEDIANA'), tr('QUOTA', 'CUOTA')],
+    align: [...(byKind ? ['l', 'l'] : []), 'l', 'r', 'r', 'r', 'r', 'r'], indent: '  ',
   }));
-  L.push('', S.dim(tr('  OK/REWORK/REJ: outcomes (+N without outcome) · QUOTA: median 5h-window use per run',
-    '  OK/RETRAB/RECH: resultados (+N sin resultado) · CUOTA: consumo mediano de la ventana de 5 h por ejecución')));
+  L.push('', S.dim(tr(`  OK/REWORK/REJ: outcomes (+N without outcome) · QUOTA: median 5h-window use per run${byKind ? '' : ' · per task kind: --by kind'}`,
+    `  OK/RETRAB/RECH: resultados (+N sin resultado) · CUOTA: consumo mediano de la ventana de 5 h por ejecución${byKind ? '' : ' · por tipo de tarea: --by kind'}`)));
   if (d.insights.length) {
     L.push('', S.bold(tr('Insights', 'Conclusiones')));
     for (const i of d.insights) {
@@ -401,8 +411,9 @@ function renderSessions(list, repo) {
 
 // ------------------------------------------------------------------------------------- quota / init
 
-// Model used for free slash commands (/usage, /config, /permissions): the light tier if any, else any tier.
-const probeModel = (cfg) => (cfg.models.tiers.light ?? Object.values(cfg.models.tiers)[0])?.model;
+// Model used for free slash commands (/usage, /config, /permissions): the standard tier (the one init
+// always resolves; light can go stale when a plan drops its cheap family), else any tier.
+const probeModel = (cfg) => (cfg.models.tiers.standard ?? cfg.models.tiers.light ?? Object.values(cfg.models.tiers)[0])?.model;
 
 function runAgySync(cfg, args, timeout = 90000) {
   fs.mkdirSync(cfg.stateDir, { recursive: true });
@@ -419,10 +430,10 @@ function quotaData(cfg) {
     return {
       key, usageGroup: g.usageGroup, allowed: g.allowed !== false, reported: Boolean(b),
       windows: b ? Object.entries(b).map(([window, x]) => ({ window, remaining: x.remaining, reset: x.reset })) : [],
-      belowThreshold: st ? !st.ok : null, warnings: st?.warnings ?? [],
+      belowThreshold: st ? !st.ok : null, warnings: st?.warnings ?? [], pace: g.allowed !== false ? st?.pace ?? null : null,
     };
   });
-  return { ok: true, ms: u.ms, at: u.at, thresholds: cfg.models.quota.minRemaining, groups };
+  return { ok: true, ms: u.ms, at: u.at, thresholds: cfg.models.quota.minRemaining, maxConcurrent: cfg.models.quota.maxConcurrent ?? 0, groups };
 }
 
 function renderQuota(q) {
@@ -446,6 +457,11 @@ function renderQuota(q) {
   L.push(table(rows, { align: ['l', 'l', 'l', 'r', 'l'], indent: '  ' }));
   const warns = q.groups.flatMap((g) => g.warnings);
   for (const w of warns) L.push(`  ${S.warn(w)}`);
+  const paceLabel = { surplus: tr('surplus: delegate freely, unused quota is lost at the reset', 'sobra: delega sin reparo, la cuota sin usar se pierde al renovarse'),
+    'on-pace': tr('on pace', 'al ritmo'), behind: tr('behind: prefer fewer, larger turns; keep small tasks yourself', 'por debajo: menos turnos y más grandes; las tareas pequeñas, hazlas tú') };
+  const paced = q.groups.filter((g) => g.pace);
+  if (paced.length) L.push('');
+  for (const g of paced) L.push(`  ${tr('Pace', 'Ritmo')} ${S.bold(g.usageGroup)}: ${(g.pace.overall === 'behind' ? S.yellow : g.pace.overall === 'surplus' ? S.green : (x) => x)(paceLabel[g.pace.overall])}`);
   return L.join('\n');
 }
 
@@ -860,7 +876,12 @@ export async function main(argv) {
       return EXIT.ok;
     }
     case 'sessions': print(values, sessionsData(cfg, values.repo), (d) => renderSessions(d, values.repo)); return EXIT.ok;
-    case 'stats': print(values, statsData(cfg), renderStats); return EXIT.ok;
+    case 'stats': {
+      const by = values.by ?? 'model';
+      if (!['model', 'kind'].includes(by)) throw new BridgeError('usage', '--by must be model or kind', EXIT.usage);
+      print(values, statsData(cfg), (d) => renderStats(d, by));
+      return EXIT.ok;
+    }
     case 'quota': {
       const q = quotaData(cfg);
       print(values, q, renderQuota);

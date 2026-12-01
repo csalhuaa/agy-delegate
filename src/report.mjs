@@ -273,6 +273,7 @@ export function renderCompact(run) {
   if (run.model.reason) L.push(`selection: ${clip(run.model.reason, 160)}`);
   const q = run.quota;
   if (q?.state) L.push(`quota ${run.model.group}: before ${q.state.summary}${q.delta ? ` · approx. used ${Object.entries(q.delta).map(([w, d]) => `${w} ${(d * 100).toFixed(2)} pp`).join(', ')}` : ''}`);
+  if (q?.state?.pace) L.push(`quota pace: ${q.state.pace.text}`);
   if (run.error) L.push(`error: ${run.error}`);
   if (run.status !== 'completed' && run.stderrTail?.trim()) L.push(`agy stderr: ${clip(run.stderrTail, 300)}`);
   const failedTools = (run.toolCalls ?? []).filter((c) => c.status === 'ERROR');

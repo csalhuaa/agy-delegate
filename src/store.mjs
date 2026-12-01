@@ -65,6 +65,15 @@ export function acquireLock(cfg, name, what = `Session "${name}"`) {
   throw new BridgeError('session_busy', `Could not lock session "${name}"`, EXIT.conflict);
 }
 
+/** Live session locks other than `except` (repository locks are not turns and are not counted). */
+export function activeTurns(cfg, except) {
+  if (!fs.existsSync(cfg.sessionsDir)) return [];
+  return fs.readdirSync(cfg.sessionsDir)
+    .filter((f) => f.endsWith('.lock') && !f.startsWith('repo-') && f !== `${except}.lock`)
+    .filter((f) => { try { const h = readJson(path.join(cfg.sessionsDir, f)); return h.pid && isAlive(h.pid); } catch { return false; } })
+    .map((f) => f.slice(0, -'.lock'.length));
+}
+
 export function readLock(cfg, name) {
   const p = path.join(cfg.sessionsDir, `${checkName(name)}.lock`);
   return fs.existsSync(p) ? readJson(p) : null;
