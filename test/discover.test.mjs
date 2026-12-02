@@ -71,6 +71,16 @@ test('buildPolicy (free plan: Hydrogen + Flash): Hydrogen for standard and deep,
   assert.deepEqual(policy.fallback, {});
 });
 
+test('buildPolicy (agy 1.5.21: Neon + Carbon + Hydrogen, sin Flash): Hydrogen para light, nunca Carbon', () => {
+  const list = ['neon', 'carbon', 'hydrogen'].flatMap((f) => ['high', 'medium', 'low']
+    .map((v) => `gemini-4-${f}-${v}\tGemini 4 ${f[0].toUpperCase()}${f.slice(1)} (${v[0].toUpperCase()}${v.slice(1)})`)).join('\n');
+  const { policy, ok, notes } = buildPolicy(BASE, parseModelList(list), ['Gemini Models']);
+  assert.ok(ok);
+  assert.deepEqual(Object.fromEntries(Object.entries(policy.tiers).map(([k, t]) => [k, t.model])),
+    { light: 'gemini-4-hydrogen-medium', standard: 'gemini-4-neon-medium', deep: 'gemini-4-neon-high' });
+  assert.ok(!notes.some((n) => /no candidate available; uses/.test(n)), 'light no se presta de standard');
+});
+
 test('buildPolicy (plan solo Flash): tiers prestados, sin Argon ni fallback', () => {
   const list = 'gemini-3.8-flash-high\tGemini 3.8 Flash (High)\ngemini-3.8-flash-low\tGemini 3.8 Flash (Low)';
   const { policy, notes, ok } = buildPolicy(BASE, parseModelList(list), ['Gemini Models']);

@@ -168,8 +168,14 @@ describe('sesiones nuevas y reanudadas', () => {
     // los turnos de continue heredan el kind de la sesión; agrupa por el modelo confirmado en el log
     const g = JSON.parse(r.out).groups.find((x) => x.kind === 'bug-hunt' && x.mode === 'read' && x.model === 'Gemini 4 Neon (Medium)');
     assert.ok(g && g.accepted === 1, r.out);
+    const m = JSON.parse(r.out).byModel.find((x) => x.model === 'Gemini 4 Neon (Medium)');
+    assert.ok(m && m.accepted === 1 && m.kind === undefined, r.out);
+    // Por defecto agrupa por modelo y effort; --by kind conserva la vista por tipo de tarea.
     const human = cli(sb, ['stats']);
-    assert.match(human.out, /bug-hunt\s+read\s+Gemini 4 Neon \(Medium\)/);
+    assert.match(human.out, /^\s+Gemini 4 Neon \(Medium\)\s+\d+/m);
+    assert.doesNotMatch(human.out, /bug-hunt\s+read/);
+    assert.match(cli(sb, ['stats', '--by', 'kind']).out, /bug-hunt\s+read\s+Gemini 4 Neon \(Medium\)/);
+    assert.equal(cli(sb, ['stats', '--by', 'tier']).code, 2);
   });
 });
 
@@ -298,7 +304,8 @@ describe('permisos, modelo e integridad', () => {
     const sb = sandbox();
     const r = cli(sb, ['start', '--repo', sb.repo, '--task', 'x', '--kind', 'impl', '--mode', 'write'], { FAKE_AGY_LABEL: 'Gemini 4 Neon (Low)', FAKE_AGY_REPORT: goodReport() });
     assert.equal(r.code, 0, r.out + r.err);
-    assert.match(r.out, /Gemini 4 Neon \(Low\) ✓ ! requested gemini-4-neon-high/);
+    assert.match(r.out, /Gemini 4 Neon \(Low\) ✓ ! requested gemini-4-neon-medium/);
+    assert.match(r.out, /^quota pace: (surplus|on-pace|behind) \(weekly \d+% left, \d+% of window ahead; 5h /m);
     assert.match(r.out, /the log confirms Gemini 4 Neon \(Low\), not the requested model/);
     const run = lastRun(sb);
     assert.equal(run.model.variant, 'low');
@@ -413,7 +420,7 @@ describe('modo escritura', () => {
     const a = args(sb);
     assert.equal(a.settings.toolPermission, 'request-review');
     assert.equal(a.settings.agentMode, 'auto');
-    assert.equal(a.argv[a.argv.indexOf('--model') + 1], 'gemini-4-neon-high');
+    assert.equal(a.argv[a.argv.indexOf('--model') + 1], 'gemini-4-neon-medium');
 
     const v = cli(sb, ['verify', '--session', 'w', '--cmd', `"${process.execPath}" -e "process.exit(0)"`]);
     assert.equal(v.code, 0, v.err + v.out);
@@ -547,6 +554,29 @@ describe('selección de modelo y cuota', () => {
     const a = cli(sb, ['start', '--repo', sb.repo, '--task', 'x', '--tier', 'argon'], { FAKE_AGY_USAGE: JSON.stringify({ argon: 0.3, argonResetDays: 6 }), FAKE_AGY_REPORT: goodReport() });
     assert.equal(a.code, 0, a.err);
     assert.match(a.out, /spending faster than the weekly pace/);
+  });
+
+  test('/usage con un modelo que el plan ya no tiene: error claro que sugiere init', () => {
+    const sb = sandbox();
+    const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'q', '--task', 'x'], { FAKE_AGY_USAGE: 'bad-model', FAKE_AGY_REPORT: goodReport() });
+    assert.equal(r.code, 9, r.err + r.out);
+    assert.match(r.err, /is not available in your plan \(run "agy-delegate init"/);
+    assert.ok(!fs.existsSync(sb.argsOut), 'no hubo turno de agy');
+  });
+
+  test('límite de turnos simultáneos: con quota.maxConcurrent turnos vivos no lanza otro', () => {
+    const sb = sandbox();
+    fs.mkdirSync(path.join(sb.state, 'sessions'), { recursive: true });
+    // Tres turnos vivos en otras sesiones (pid de este proceso) y un bloqueo de repositorio, que no cuenta.
+    for (const n of ['a', 'b', 'd', 'repo-0123456789abcdef']) fs.writeFileSync(path.join(sb.state, 'sessions', `${n}.lock`), JSON.stringify({ pid: process.pid }));
+    const r = cli(sb, ['start', '--repo', sb.repo, '--session', 'c', '--task', 'x'], { FAKE_AGY_REPORT: goodReport() });
+    assert.equal(r.code, 6, r.err + r.out);
+    assert.match(r.err, /3 agy turn\(s\) already running \(a, b, d\); the limit is 3/);
+    assert.ok(!fs.existsSync(sb.argsOut), 'no hubo turno de agy');
+    assert.ok(!fs.existsSync(path.join(sb.state, 'sessions', 'c.lock')), 'libera su propio bloqueo');
+    fs.rmSync(path.join(sb.state, 'sessions', 'b.lock'));
+    const ok = cli(sb, ['start', '--repo', sb.repo, '--session', 'c', '--task', 'x'], { FAKE_AGY_REPORT: goodReport() });
+    assert.equal(ok.code, 0, ok.err + ok.out);
   });
 
   test('/usage no disponible: falla cerrado sin lanzar agy ni dejar sesión', () => {

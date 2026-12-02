@@ -11,7 +11,7 @@ import { denyReason, fingerprint, diffFingerprints, git } from '../src/snapshot.
 import { sanitizedEnv } from '../src/config.mjs';
 import { outsideWorkspacePaths } from '../src/permissions.mjs';
 import { treeSnapshot, treeDiffEntries, gitState, revertTurn, repoRoot, saveRevertData } from '../src/tree.mjs';
-import { quotaCheck } from '../src/models.mjs';
+import { quotaCheck, quotaPace } from '../src/models.mjs';
 import { median } from '../src/store.mjs';
 
 // Repo git temporal con identidad local (no depende de la configuración global del usuario).
@@ -512,4 +512,21 @@ test('outsideWorkspacePaths ignora salidas generadas de la propia conversación 
   assert.ok(out.some((p) => p.includes('conv-2')));
   assert.ok(out.some((p) => p.includes('otro-repo')));
   assert.ok(!out.some((p) => p.includes('conv-1')));
+});
+
+test('quotaPace: sobra, al ritmo y por debajo según la cuota que queda y el tiempo hasta cada renovación', () => {
+  const now = Date.parse('2026-12-01T00:00:00Z');
+  const policy = { quota: { paceSlack: 0.15 } };
+  const at = (h) => new Date(now + h * 3600e3).toISOString();
+  // Quedan 2 días de 7 (29 %) con el 80 % semanal: se perdería al renovarse.
+  const surplus = quotaPace(policy, { weekly: { remaining: 0.8, reset: at(48) }, '5h': { remaining: 0.9, reset: at(4) } }, now);
+  assert.equal(surplus.overall, 'surplus');
+  assert.match(surplus.text, /^surplus \(weekly 80% left, 29% of window ahead; 5h 90% left, 80% of window ahead\)$/);
+  // Semanal al ritmo; ventana de 5 h sin usar (renovación en el pasado): toda por delante.
+  assert.equal(quotaPace(policy, { weekly: { remaining: 0.7, reset: at(120) }, '5h': { remaining: 1, reset: '1970-01-01T00:00:00Z' } }, now).overall, 'on-pace');
+  // Semanal con sobra pero la ventana de 5 h agotándose: manda la que va por debajo.
+  const behind = quotaPace(policy, { weekly: { remaining: 0.9, reset: at(24) }, '5h': { remaining: 0.2, reset: at(4) } }, now);
+  assert.equal(behind.overall, 'behind');
+  assert.deepEqual(behind.windows.map((w) => w.status), ['surplus', 'behind']);
+  assert.equal(quotaPace(policy, {}, now), null);
 });

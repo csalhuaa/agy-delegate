@@ -41,7 +41,8 @@ agy-delegate setup
 `setup` does everything in one step, uses no quota and can be re-run safely:
 
 1. `init`: reads `agy models` and `agy /usage` and writes a model policy for **your** plan. On the free plan
-   (Hydrogen + Flash) Hydrogen takes the standard and deep tiers; on Pro, Neon; Flash-only plans use Flash.
+   (Hydrogen + Flash) Hydrogen takes the standard and deep tiers; on Pro, Neon, with Hydrogen (half Neon's price
+   per token) as the light tier when the plan has no Flash. Carbon, which costs more than Neon, is never picked.
 2. `skill install --instructions` for every agent found on the machine (Claude Code, Codex): the skill plus a
    short "delegate by default" rule in its global instructions (`--no-instructions` to skip the rule).
 3. `doctor`: checks agy, models, permissions, quota and the installation.
@@ -123,10 +124,17 @@ local verify: `npm test` → exit 0 ✓ (auto)
 
 ### Task kinds and models
 
-`--kind` picks a tier from your policy: `explore`, `bug-hunt`, `debug`, `review`, `tests` → standard ·
-`impl`, `architecture` → deep · `logs`, `inventory`, `docs` → light. Aliases such as `implement`,
+`--kind` picks a tier from your policy: `explore`, `bug-hunt`, `debug`, `review`, `tests`, `impl` → standard ·
+`architecture` → deep · `logs`, `inventory`, `docs` → light. Aliases such as `implement`,
 `investigate` or `audit` are normalized. Precedence: `--model` > `--tier` > kind > mode default. Each kind also
-has a default timeout taken from real usage (implementation turns: median ~14 minutes).
+has a default timeout taken from real usage (implementation turns: median ~14 minutes). At most
+`quota.maxConcurrent` turns (default 3) run at once across all sessions; a further `start`/`continue` exits
+with code 6.
+
+Every report and `agy-delegate quota` show the **quota pace**: the quota left in each window (weekly and 5-hour)
+against the share of the window still ahead. `surplus` means quota that will be lost at the reset (delegate
+more), `behind` means spending faster than the window lasts (delegate only large, clear tasks). It is advisory;
+only `quota.minRemaining` blocks a turn.
 
 Claude and GPT models offered through Antigravity are never used. The `argon` tier
 is only used on request (`--tier argon`, `--model`). On plans where `/usage` reports it as a separate quota
@@ -222,6 +230,27 @@ account e-mail; do not share run folders without checking them.
 
 Exit codes: 0 ok · 1 error · 2 usage · 3 agy (incl. `permission_denied`) · 4 timeout · 5 cancelled ·
 6 busy · 7 invalid output · 8 integrity · 9 quota.
+
+### Settings
+
+Put only the keys you want to change in `models.json` or `profiles.json` in your config directory; they are
+merged over the package defaults (`config/` in the package), and `init` keeps them (it only rewrites `groups`,
+`tiers` and `fallback`).
+
+| File · key | Default | Purpose |
+|---|---|---|
+| `models.json` · `quota.minRemaining` | `{ "weekly": 0.1, "5h": 0.05 }` | Below this fraction left, a turn is refused (exit 9). |
+| `models.json` · `quota.maxConcurrent` | `3` | agy turns running at once across all sessions; `0` = no limit. |
+| `models.json` · `quota.paceSlack` | `0.15` | How far quota left may drift from the time left before the pace reads `surplus` or `behind`. |
+| `models.json` · `quota.check` | `true` | `false` delegates without reading the quota (no threshold, no pace). |
+| `models.json` · `quota.cacheSec` | `600` | Seconds a `/usage` reading is reused before a turn. |
+| `models.json` · `kinds` | see `config/models.json` | Tier per task kind, e.g. `{ "impl": "deep" }`. |
+| `models.json` · `defaults` | `{ "read": "standard", "write": "standard" }` | Tier when no kind is given. |
+| `profiles.json` · `limits.timeoutSec`, `limits.timeoutByKind` | 900 s; per kind | Turn timeout (`--timeout` and the repository's `timeoutSec` take precedence). |
+| `profiles.json` · `limits.maxTurnsPerSession`, `limits.maxConsecutiveBad` | `12`, `2` | Safety caps for a session and for correction loops. |
+| `profiles.json` · `sandbox.enabled` | `true` | agy's terminal sandbox for Gemini's commands. |
+
+Per-repository settings (`verify`, `autoVerify`, `timeoutSec`) live in `.agy-delegate.json` (see above).
 
 ## Status
 

@@ -6,7 +6,22 @@
 - `repo-config`: writes `.agy-delegate.json`, detecting the test command (npm/pnpm/yarn/bun, pytest with the
   virtualenv, also from a git worktree, go, cargo) or taking `--verify`; `--auto-verify`, `--dry-run`.
 
+### Changed
+- Cost-aware model policy: `impl` and write-mode turns use the standard tier (Neon Medium) instead of deep
+  (Neon High), which cost 2-3x the quota per turn; deep stays for `architecture` and explicit `--tier deep`.
+  Hydrogen (half Neon's price per token) is now a light-tier candidate when the plan has no Flash; Carbon, now
+  pricier than Neon, is never a tier candidate.
+- At most `quota.maxConcurrent` (default 3) agy turns run at once; parallel turns drained the 5-hour window.
+- Quota pace: every report and `quota` say whether the quota left is ahead of (`surplus`), on, or `behind` the
+  time left to each reset (weekly and 5-hour), so the calling agent delegates more when the quota would be lost
+  and less when it is running short. Advisory; `quota.paceSlack` (default 0.15) sets the margin.
+- `stats` groups by model and effort by default; `stats --by kind` keeps the per-task-kind view.
+- README: a Settings section listing every tunable key with its default.
+
 ### Fixed
+- After agy 1.5.21 dropped Flash, `quota`, `doctor` and the light kinds failed with a misleading
+  "was it run as a prompt?": the free slash commands now use the standard tier's model, and an unknown model is
+  reported as such, suggesting `init`.
 - Tests that hang in agy's sandbox (FastAPI/Starlette TestClient, asyncio on Windows, local servers) no longer
   burn whole turns: Gemini is told to stop such a test after ~3 minutes without progress and never rerun it, the
   report names the commands agy was still waiting on when it stopped the turn and how to run them natively, and

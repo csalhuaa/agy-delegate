@@ -24,6 +24,8 @@ if (argv[0] === 'models') {
 if (opt('--print') === '/usage') {
   if (E.FAKE_AGY_USAGE_LOG) fs.appendFileSync(E.FAKE_AGY_USAGE_LOG, `${opt('--model')}\n`);
   if (E.FAKE_AGY_USAGE === 'broken') { process.stdout.write('nope'); process.exit(1); }
+  // agy 1.5.21 rejects a model the plan dropped before running anything (status ERROR, exit 0).
+  if (E.FAKE_AGY_USAGE === 'bad-model') { process.stdout.write(JSON.stringify({ conversation_id: '', status: 'ERROR', response: '', error: `invalid model selection (--model "${opt('--model')}" --effort ""): model ${opt('--model')} is not recognized as a known model or custom model in settings` })); process.exit(0); }
   const f = JSON.parse(E.FAKE_AGY_USAGE ?? '{}'); // { gemini5h, geminiWeekly, argon, gemini5hAfter }
   const after = E.FAKE_AGY_USAGE_LOG && fs.readFileSync(E.FAKE_AGY_USAGE_LOG, 'utf8').trim().split('\n').length > 1;
   const b = (id, window, r, reset) => ({ id, window, remaining_fraction: r, reset_time: reset });
