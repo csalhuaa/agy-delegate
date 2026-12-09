@@ -1,6 +1,23 @@
 # Changelog
 
-## 0.2.1 (unreleased)
+## Unreleased
+
+### Fixed
+- Turning the sandbox off (`sandbox.enabled: false`, `AGY_DELEGATE_SANDBOX=0`) was documented as removing the
+  isolation, but with `toolPermission: request-review` agy still isolates terminal commands (local connections fail
+  with `EACCES`, measured with agy 1.5.21). Gemini now keeps the sandbox warning in that case, and the report says
+  which case applied. Only `always-proceed` with the sandbox off runs commands natively.
+
+### Added
+- Command guard: `agy-delegate guard install|uninstall|status` (also run by `setup`) adds an agy `PreToolUse` hook
+  that blocks destructive or outward-facing commands in delegated turns (git push/reset --hard/clean, Docker
+  volumes, database drops, deletes outside the workspace, publishing, deploys, `gh` writes, credential files),
+  in any permission mode. It does nothing in your own agy sessions. Rules are configurable (`guard.extraRules`,
+  `guard.disable`); Gemini is told what is forbidden, the report lists blocked commands and `doctor` checks it.
+- README: "Running Gemini's commands natively", the opt-in user setting for that and its trade-off (no command
+  reviewer); SECURITY and ARCHITECTURE updated to match.
+
+## 0.2.1 (2026-12-02)
 
 ### Added
 - `repo-config`: writes `.agy-delegate.json`, detecting the test command (npm/pnpm/yarn/bun, pytest with the

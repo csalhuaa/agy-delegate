@@ -46,7 +46,7 @@ if (E.FAKE_AGY_ARGS_OUT) {
   fs.writeFileSync(E.FAKE_AGY_ARGS_OUT, JSON.stringify({
     argv, cwd: process.cwd(), pid: process.pid,
     settings: opt('--settings') ? JSON.parse(fs.readFileSync(opt('--settings'), 'utf8')) : null,
-    sawGeminiKey: 'GEMINI_API_KEY' in E, userProfile: E.USERPROFILE ?? null,
+    sawGeminiKey: 'GEMINI_API_KEY' in E, userProfile: E.USERPROFILE ?? null, guardRules: E.AGY_DELEGATE_GUARD ?? null,
   }));
 }
 
@@ -86,6 +86,8 @@ for (const [rel, content] of Object.entries(JSON.parse(E.FAKE_AGY_WRITE ?? '{}')
   fs.mkdirSync(path.dirname(path.join(process.cwd(), rel)), { recursive: true });
   fs.writeFileSync(path.join(process.cwd(), rel), content);
 }
+// Simula una denegación del hook del guardia: la registra junto a las reglas del turno, como hace src/guard.mjs.
+if (E.FAKE_AGY_GUARD_BLOCK && E.AGY_DELEGATE_GUARD) fs.appendFileSync(path.join(path.dirname(E.AGY_DELEGATE_GUARD), 'guard.log'), `${JSON.stringify({ ts: new Date().toISOString(), id: 'git-push', command: E.FAKE_AGY_GUARD_BLOCK })}\n`);
 if (E.FAKE_AGY_ESCAPE_WRITE) fs.writeFileSync(E.FAKE_AGY_ESCAPE_WRITE, 'escaped');
 
 if (E.FAKE_AGY_EXIT) {

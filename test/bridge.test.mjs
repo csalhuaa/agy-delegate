@@ -768,7 +768,19 @@ describe('V1: sandbox, rendimiento y skill', () => {
     assert.ok(!a.argv.includes('--sandbox'));
     assert.equal(a.settings.enableTerminalSandbox, false);
     assert.equal(a.settings.toolPermission, 'request-review', 'sin sandbox no se relajan los permisos');
-    assert.match(off.out, /sandbox not requested \(config\): Auto may enable it/);
+    assert.match(off.out, /sandbox not requested, but toolPermission request-review still isolates terminal commands/);
+    // request-review still isolates the terminal (measured, agy 1.5.21): Gemini keeps the sandbox warning.
+    const promptOf = () => fs.readFileSync(path.join(sb.state, 'runs', lastRun(sb).runId, 'prompt.txt'), 'utf8');
+    assert.match(promptOf(), /^SANDBOX: /m);
+    // always-proceed with the sandbox off: commands run natively; no sandbox warning to Gemini, and the report says so.
+    fs.mkdirSync(path.join(sb.root, 'config'), { recursive: true });
+    fs.writeFileSync(path.join(sb.root, 'config', 'profiles.json'), JSON.stringify({ read: { settings: { toolPermission: 'always-proceed' } } }));
+    const free = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { AGY_DELEGATE_SANDBOX: '0', FAKE_AGY_REPORT: goodReport() });
+    fs.rmSync(path.join(sb.root, 'config', 'profiles.json'));
+    assert.equal(free.code, 0, free.out + free.err);
+    assert.equal(args(sb).settings.toolPermission, 'always-proceed');
+    assert.match(free.out, /no terminal isolation \(sandbox off, toolPermission always-proceed\)/);
+    assert.doesNotMatch(promptOf(), /^SANDBOX: /m);
     assert.match(off.out, /--link deps: WRITABLE link to the original/);
     const linkedOn = cli(sb, ['start', '--repo', sb.repo, '--isolation', 'copy', '--task', 'x', '--link', 'deps'], { FAKE_AGY_REPORT: goodReport() });
     assert.equal(cli(sb, ['start', '--repo', sb.repo, '--task', 'x', '--link', 'deps']).code, 2, '--link solo con --isolation copy');
@@ -1318,5 +1330,44 @@ describe('salida para personas: --json y doctor', () => {
     assert.ok(Array.isArray(checks) && checks.length > 3, ok.out + ok.err);
     assert.ok(checks.every((c) => ['ok', 'warn', 'fail'].includes(c.status)));
     assert.equal(ok.code, checks.some((c) => c.status === 'fail') ? 1 : 0);
+  });
+});
+
+describe('guardia de comandos (hook PreToolUse)', () => {
+  test('reglas del turno, prompt con la lista de prohibidos solo si está instalado, y bloqueos en el informe', () => {
+    const sb = sandbox();
+    const promptOf = () => fs.readFileSync(path.join(sb.state, 'runs', lastRun(sb).runId, 'prompt.txt'), 'utf8');
+    // Sin instalar y con aislamiento (por defecto): sin aviso, sin la lista en el prompt, pero las reglas viajan igual.
+    const plain = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { FAKE_AGY_REPORT: goodReport() });
+    assert.equal(plain.code, 0, plain.out + plain.err);
+    assert.doesNotMatch(plain.out, /command guard/);
+    assert.doesNotMatch(promptOf(), /^FORBIDDEN/m);
+    const rulesFile = args(sb).guardRules;
+    assert.ok(rulesFile && fs.existsSync(rulesFile), 'el puente pasa a agy la ruta de las reglas del turno');
+    const rules = JSON.parse(fs.readFileSync(rulesFile, 'utf8'));
+    assert.ok(same(rules.workspaces[0], sb.repo), 'el workspace del turno es el repositorio');
+    assert.ok(rules.rules.some((r) => r.id === 'git-push'));
+    // Sin aislamiento y sin guardia instalado: aviso claro.
+    fs.mkdirSync(path.join(sb.root, 'config'), { recursive: true });
+    fs.writeFileSync(path.join(sb.root, 'config', 'profiles.json'), JSON.stringify({ sandbox: { enabled: false }, read: { settings: { toolPermission: 'always-proceed' } } }));
+    const naked = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { FAKE_AGY_REPORT: goodReport() });
+    assert.match(naked.out, /command guard not installed: with no terminal isolation nothing blocks destructive commands/);
+    // Instalado: la lista va en el prompt y los bloqueos del hook salen en el informe y en run.json.
+    const inst = cli(sb, ['guard', 'install']);
+    assert.equal(inst.code, 0, inst.err);
+    assert.match(cli(sb, ['guard', 'status']).out, /installed/);
+    const guarded = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { FAKE_AGY_REPORT: goodReport(), FAKE_AGY_GUARD_BLOCK: 'git push origin main' });
+    assert.equal(guarded.code, 0, guarded.out + guarded.err);
+    assert.match(promptOf(), /^FORBIDDEN \(a guard blocks these commands/m);
+    assert.doesNotMatch(guarded.out, /command guard not installed/);
+    assert.match(guarded.out, /the command guard blocked 1 command\(s\): git-push: git push origin main/);
+    assert.deepEqual(lastRun(sb).guard.blocked.map((b) => b.id), ['git-push']);
+    assert.equal(lastRun(sb).guard.active, true);
+    // Una regla inválida del usuario se rechaza antes de lanzar agy.
+    fs.writeFileSync(path.join(sb.root, 'config', 'profiles.json'), JSON.stringify({ guard: { extraRules: [{ id: 'bad', pattern: '(' }] } }));
+    const bad = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { FAKE_AGY_REPORT: goodReport() });
+    assert.equal(bad.code, 2, bad.out + bad.err);
+    assert.match(bad.err, /profiles\.json guard: guard rule "bad": invalid pattern/);
+    assert.match(cli(sb, ['guard', 'uninstall']).out, /removed/);
   });
 });

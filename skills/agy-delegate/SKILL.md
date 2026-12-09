@@ -67,6 +67,9 @@ EOF
   the user authorized it.
 - One feature or module (with its tests) per turn; split plans that span several features. At most
   `quota.maxConcurrent` turns (3 by default) run at once.
+- A command guard blocks destructive or outward-facing commands in delegated turns (git push, hard resets, Docker
+  volumes, deletes outside the workspace, deploys...). If the report says it blocked something the task needs, run
+  it yourself after checking it, or ask the user.
 - Every report has a `quota pace:` line (`surplus` / `on-pace` / `behind`, from the quota left against the time to
   each reset): delegate more on surplus; when behind, prefer fewer, larger turns and keep small tasks yourself. Never Claude or GPT models through agy.
 - Turns take minutes (implementation: median ~14 min). Run them in the background when your harness allows it;

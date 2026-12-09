@@ -170,7 +170,8 @@ local sockets or an event loop (FastAPI/Starlette `TestClient`, asyncio, local s
 instead of failing, whether the workspace is the main checkout or a git worktree; the turn then waits until agy stops it. Gemini is told to stop such a test and leave it to you, and when
 agy stops a turn the report names the commands that never finished. For repositories with this kind of test, set
 `verify` with `autoVerify: true`: the bridge then runs the suite natively right after each write turn (also after a
-timeout), and Gemini is told not to wait on tests that hang:
+timeout), and Gemini is told not to wait on tests that hang (or let Gemini run them itself: see "Running
+Gemini's commands natively"):
 
 ```bash
 agy-delegate repo-config --auto-verify        # or: --verify "<your test command>" --auto-verify
@@ -183,6 +184,7 @@ agy-delegate quota       # remaining quota per group, with reset times
 agy-delegate stats       # acceptance, rework, time and quota per task kind and model, with insights
 agy-delegate sessions    # open sessions, history size, last activity
 agy-delegate doctor      # setup check (exit 1 on failure)
+agy-delegate guard install   # command guard for delegated turns (setup installs it; see below)
 agy-delegate prune       # delete old run details and close sessions idle for a week (the ledger is kept)
 ```
 
@@ -194,7 +196,7 @@ Human-facing output is available in Spanish with `AGY_DELEGATE_LANG=es`; agent-f
 - Gemini runs in agy's **Auto mode with `request-review`** and the **terminal sandbox**: it edits inside the
   workspace and runs commands in the sandbox; anything destructive or outside the project needs approval, which
   is denied when headless, ending the turn (fail closed). The sandbox keeps `.git` read-only, so Gemini cannot
-  commit or move HEAD.
+  commit or move HEAD. This is the default; you can opt out (see "Running Gemini's commands natively").
 - The only extra rule denies **reading credential stores in your home directory** (`.ssh`, `.aws`, `.gnupg`,
   `.npmrc`, cloud CLI configs, OS keychains...), per platform. Project files, including `.env`, stay readable,
   as in your normal Antigravity use.
@@ -202,6 +204,8 @@ Human-facing output is available in Spanish with `AGY_DELEGATE_LANG=es`; agent-f
   aborted if the log shows another model group or the paid API endpoint.
 - The model is confirmed from agy's log; a turn that cannot be confirmed is `model_unverified` (exit 8).
 - Secrets that look like credentials are redacted from stored reports and logs (best effort).
+- A **command guard** (an agy `PreToolUse` hook) blocks destructive or outward-facing commands in delegated
+  turns, in any permission mode: see "Command guard".
 - Every write turn is a diff and can be reverted. `revert` refuses to touch files changed after the turn.
 - `verify` runs only on the exact code the turn left, and only a command you or your agent wrote (never one
   taken from Gemini's report).
@@ -225,7 +229,7 @@ account e-mail; do not share run folders without checking them.
 | `AGY_DELEGATE_STATE` | State directory (sessions, runs, ledger). |
 | `AGY_DELEGATE_LANG` | `es` for Spanish human output. |
 | `AGY_DELEGATE_SESSION_TTL_DAYS` | Days of inactivity after which an unclosed session is closed automatically (default 7, `0` disables). |
-| `AGY_DELEGATE_SANDBOX` | `0` to request no terminal sandbox (see the caveat in ARCHITECTURE.md). |
+| `AGY_DELEGATE_SANDBOX` | `0` to request no terminal sandbox. Alone it does not remove the isolation: see "Running Gemini's commands natively". |
 | `AGY_DELEGATE_AGY_CMD` | JSON array overriding the agy command (testing). |
 
 Exit codes: 0 ok · 1 error · 2 usage · 3 agy (incl. `permission_denied`) · 4 timeout · 5 cancelled ·
@@ -248,9 +252,57 @@ merged over the package defaults (`config/` in the package), and `init` keeps th
 | `models.json` · `defaults` | `{ "read": "standard", "write": "standard" }` | Tier when no kind is given. |
 | `profiles.json` · `limits.timeoutSec`, `limits.timeoutByKind` | 900 s; per kind | Turn timeout (`--timeout` and the repository's `timeoutSec` take precedence). |
 | `profiles.json` · `limits.maxTurnsPerSession`, `limits.maxConsecutiveBad` | `12`, `2` | Safety caps for a session and for correction loops. |
-| `profiles.json` · `sandbox.enabled` | `true` | agy's terminal sandbox for Gemini's commands. |
+| `profiles.json` · `sandbox.enabled` | `true` | agy's terminal sandbox for Gemini's commands. Turning it off alone does not remove the isolation (see below). |
+| `profiles.json` · `read.settings.toolPermission`, `write.settings.toolPermission` | `request-review` | `always-proceed` (with the sandbox off) runs Gemini's commands natively and unreviewed. |
+| `profiles.json` · `guard.extraRules`, `guard.disable` | `[]` | Your own guard rules (`{ id, pattern, reason }`, case-insensitive JS regex) and the ids of rules or checks to turn off. `guard.enabled: false` turns the guard off. |
 
 Per-repository settings (`verify`, `autoVerify`, `timeoutSec`) live in `.agy-delegate.json` (see above).
+
+### Running Gemini's commands natively
+
+By default Gemini's terminal commands are isolated: local connections (localhost, test clients, browsers),
+writes to git-ignored paths and the network are blocked, and each command takes ~5-8 s. Turning the sandbox off is
+not enough: with `toolPermission: request-review` agy still isolates commands (measured with agy 1.5.21). To let
+Gemini run tests with databases or local servers, use localhost and browsers, and install dependencies, as in your
+own `always-proceed` use of agy, put this in `profiles.json` in your config directory:
+
+```json
+{
+  "sandbox": { "enabled": false },
+  "read":  { "settings": { "toolPermission": "always-proceed" } },
+  "write": { "settings": { "toolPermission": "always-proceed" } }
+}
+```
+
+The trade-off: agy's command reviewer is off too, so Gemini's commands run unreviewed with your user's access to
+the machine (including files outside the project; the deny rules only cover agy's file-reading tool). What remains:
+the command guard below, the revertible diff of each turn, and the report, which lists the commands that ran and
+warns that there was no isolation. Also keep production credentials out of the `.env` files Gemini works with.
+
+### Command guard
+
+agy ignores `permissions.deny` command rules with `always-proceed` (measured with agy 1.5.21), but a `PreToolUse`
+hook that answers "deny" blocks a command in any mode. `agy-delegate guard install` (part of `setup`) adds one to
+agy's shared `~/.gemini/config/hooks.json`. It acts **only in delegated turns**: the bridge marks its own agy process
+and points the hook at that turn's rules, so your own agy sessions are not affected.
+
+It blocks, by default:
+
+- git: `push`, `reset --hard`, `clean -f`, `restore` and `checkout` that discard changes, deleting branches,
+  dropping stashes, rebasing or rewriting history;
+- Docker volumes and prunes (`down -v`, `volume rm`, `system prune`...); database resets and drops (`prisma migrate
+  reset`, `DROP DATABASE`, `dropdb`);
+- deleting anything outside the workspace, the workspace root or `.git` (rm, del, rd, Remove-Item...), and deletes
+  whose target is a variable it cannot resolve;
+- publishing packages, deploying (vercel, netlify, firebase, terraform, kubectl, helm, cloud CLIs), changing GitHub
+  state with `gh`, and dumping stored credentials;
+- naming credential files under your home directory (`~/.ssh`, `~/.aws`, `~/.npmrc`...); shutdown and disk tools.
+
+Gemini is told what is forbidden, a blocked command fails with the reason, and the report lists what was blocked.
+Tested with a real turn: the five forbidden commands were blocked and the allowed ones ran. It guards against
+mistakes, not an adversary: a command phrased to dodge the patterns (or a `cd` before a relative delete) gets
+through. Add rules with `guard.extraRules` or turn some off with `guard.disable` (see Settings); `doctor` reports
+whether the guard is installed and fails when there is no terminal isolation and no guard.
 
 ## Status
 

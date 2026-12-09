@@ -85,8 +85,23 @@ Measured with the same commands: about 5-8 s per command inside agy's sandbox ve
 writes to git-ignored paths (`node_modules`, `dist`, caches), so builds and installs are better run by the
 calling agent or by `verify`, natively. The prompt asks Gemini to report such blocks instead of retrying.
 
-`sandbox.enabled: false` (or `AGY_DELEGATE_SANDBOX=0`) only stops requesting the sandbox; agy's documentation says
-Auto may enable it on its own, so it guarantees neither speed nor the absence of isolation. The default stays on.
+`sandbox.enabled: false` (or `AGY_DELEGATE_SANDBOX=0`) alone does **not** remove the isolation. Measured with agy
+1.5.21 (a local HTTP server and a `fetch` to it on 127.0.0.1): with `toolPermission: request-review` the connection
+fails with `EACCES` with the sandbox off, with or without Auto mode; only `toolPermission: always-proceed` with the
+sandbox off runs commands natively (local connections, git-ignored paths and full speed work). That combination
+also removes agy's command reviewer: commands run unreviewed with your user's access to the machine, exactly as in
+your own `always-proceed` use of agy. The default stays isolated; `terminalIsolated()` decides whether Gemini gets
+the sandbox warning and the report says which case applied.
+
+**Command guard.** agy ignores `permissions.deny` `command(...)` rules with `always-proceed` (measured: a denied
+`git log` still ran). A `PreToolUse` hook answering `{"decision":"deny"}` blocks the call in any mode, so
+`src/guard.mjs` is installed once in agy's shared `~/.gemini/config/hooks.json`. Because that file also applies to
+the user's own agy sessions, the hook does nothing unless `AGY_DELEGATE_GUARD` is set: the bridge sets it, for its
+own agy process only, to the turn's rules file (rules from `profiles.json` plus the workspace and home paths). A
+denied call is logged next to the rules and shown in the report; missing rules fail closed. Two checks are code
+rather than patterns: deletes are resolved against the workspace (outside, the root itself, `.git`, or an
+unresolvable variable are denied), and credential paths are matched only under the home directory, so a project's
+`.npmrc` stays readable.
 
 Bridge overhead per turn: two tree snapshots (0.4-0.6 s each on a 5,000-file repository) and one `/usage` query
 (~5 s; the post-turn answer is reused as the next pre-turn check for 10 minutes).

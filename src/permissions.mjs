@@ -43,6 +43,13 @@ export function buildAgySettings(cfg, mode, ws, home) {
 /** Interruptor único del sandbox de terminal (config/profiles.json → sandbox.enabled). */
 export const sandboxEnabled = (cfg) => cfg.profiles.sandbox?.enabled !== false;
 
+/**
+ * Whether Gemini's terminal commands run isolated (loopback, git-ignored paths and network blocked). Measured with
+ * agy 1.5.21: toolPermission "request-review" isolates commands even with the sandbox off; only "always-proceed"
+ * with the sandbox off runs them natively.
+ */
+export const terminalIsolated = (cfg, mode) => sandboxEnabled(cfg) || cfg.profiles[mode]?.settings?.toolPermission !== 'always-proceed';
+
 /** Flags de agy para el modo, con --sandbox solo si el sandbox está activado. */
 export const agyFlags = (cfg, mode) => [...(sandboxEnabled(cfg) ? ['--sandbox'] : []), ...cfg.profiles[mode].flags];
 

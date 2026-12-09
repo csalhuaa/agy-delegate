@@ -7,7 +7,8 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { spawnSync } from 'node:child_process';
 import { loadConfig, sanitizedEnv, ROOT, defaultStateDir, normalizePath, samePath, isDevCheckout } from './config.mjs';
-import { buildAgySettings } from './permissions.mjs';
+import { buildAgySettings, terminalIsolated } from './permissions.mjs';
+import { guardStatus, installGuard, uninstallGuard } from './guard.mjs';
 import { delegate, storeUsage, verifySession, revertRun } from './delegate.mjs';
 import { repoRoot } from './tree.mjs';
 import { loadRepoConfig, detectVerify, REPO_CONFIG } from './repoconfig.mjs';
@@ -46,6 +47,7 @@ Setup and status (for humans; --json for machines):
   stats     [--by model|kind]          acceptance, rework, time and quota per model+effort (or per task kind)
   sessions  [--repo DIR]               open sessions
   skill     install|uninstall|status [--agent claude|codex|all] [--instructions] [--project [--repo DIR]]
+  guard     install|uninstall|status   command guard for delegated turns (agy hook; inactive in your own agy use)
   prune     [--keep N] [--idle-days N] [--dry-run] · cancel --session NAME · drop --session NAME [--delete-conv]
 
 Kinds: explore, bug-hunt, debug, review, tests (standard) · impl, architecture (deep) · logs, inventory,
@@ -78,6 +80,7 @@ Configuración y estado (para personas; --json para máquinas):
   stats     [--by model|kind]          aceptación, retrabajo, tiempo y cuota por modelo+effort (o por tipo de tarea)
   sessions  [--repo DIR]               sesiones abiertas
   skill     install|uninstall|status [--agent claude|codex|all] [--instructions] [--project [--repo DIR]]
+  guard     install|uninstall|status   guardia de comandos de los turnos delegados (hook de agy; inactivo en tu uso de agy)
   prune     [--keep N] [--idle-days N] [--dry-run] · cancel --session NOMBRE · drop --session NOMBRE [--delete-conv]
 
 Tipos: explore, bug-hunt, debug, review, tests (standard) · impl, architecture (deep) · logs, inventory,
@@ -716,6 +719,22 @@ function repoConfigCmd({ repo = '.', verify, autoVerify = false, dryRun = false 
 
 // --------------------------------------------------------------------------------------------- setup
 
+// --------------------------------------------------------------------------------------------- guard
+
+function guardCmd(cfg, action) {
+  if (action === 'install') {
+    const file = installGuard(cfg);
+    return `${S.ok()} ${tr(`command guard installed in ${file} (it acts only in delegated turns)`, `guardia de comandos instalado en ${file} (solo actúa en los turnos delegados)`)}`;
+  }
+  if (action === 'uninstall') return uninstallGuard(cfg) ? tr('command guard removed', 'guardia de comandos eliminado') : tr('command guard was not installed', 'el guardia de comandos no estaba instalado');
+  if (action === 'status' || action == null) {
+    const g = guardStatus(cfg);
+    if (g.error) return `${S.fail()} ${g.file}: ${g.error}`;
+    return g.installed ? `${g.current ? S.ok() : S.warn()} ${tr('installed', 'instalado')}: ${g.file}${g.current ? '' : ` (${tr('another copy; run guard install', 'otra copia; ejecuta guard install')})`}` : `${S.warn()} ${tr('not installed', 'no instalado')}: ${cfg.cliCmd} guard install`;
+  }
+  throw new BridgeError('usage', 'guard install|uninstall|status', EXIT.usage);
+}
+
 /**
  * One-step setup: model policy for the user's plan, the skill (plus the "delegate by default" rule) for every
  * agent found on this machine, then the doctor report. Each step is idempotent, so setup can be re-run.
@@ -737,6 +756,7 @@ function setup(cfg, { agent, instructions = true, project = null } = {}) {
   const where = project ? tr(` in ${project}`, ` en ${project}`) : '';
   L.push('', S.bold(tr(`2/3 Skill for ${names.map((n) => all[n]?.label ?? n).join(', ')}${where}`, `2/3 Skill para ${names.map((n) => all[n]?.label ?? n).join(', ')}${where}`)));
   for (const n of names) L.push(skill(cfg, 'install', { agent: n, instructions, project }).split('\n').filter((l) => !l.includes('--instructions')).join('\n'));
+  L.push(guardCmd(cfg, 'install'));
   const checks = doctorData(cfg);
   L.push('', S.bold(tr('3/3 Check', '3/3 Comprobación')), renderDoctor(checks));
   return { text: L.join('\n'), failed: checks.some((c) => c.status === 'fail') };
@@ -786,6 +806,13 @@ function doctorData(cfg) {
     add('permissions', bad.length ? 'fail' : foreign.length ? 'warn' : 'ok', `${mode} mode: ${(global.deny ?? []).length} credential deny rules`,
       bad.length ? bad.join('; ') : foreign.length ? `rules in other scopes (${foreign.join(', ')}) take precedence: review them with agy -p /permissions` : null);
   }
+  const isolated = ['read', 'write'].every((mode) => terminalIsolated(cfg, mode));
+  const g = guardStatus(cfg);
+  add('permissions', 'ok', isolated ? 'terminal: isolated (sandbox or request-review)' : 'terminal: native (sandbox off, toolPermission always-proceed)',
+    isolated ? null : "Gemini's commands run unreviewed with your access to this machine; the command guard is the barrier");
+  if (cfg.profiles.guard?.enabled === false) add('permissions', isolated ? 'ok' : 'warn', 'command guard: disabled in profiles.json', isolated ? null : 'nothing blocks destructive commands');
+  else add('permissions', g.installed && g.current ? 'ok' : isolated ? 'warn' : 'fail', `command guard: ${g.installed ? (g.current ? 'installed' : 'installed from another copy') : 'not installed'}`,
+    g.error ?? (g.installed && g.current ? g.file : `run: ${cfg.cliCmd} guard install`));
   const q = quotaData(cfg);
   if (!q.ok) add('quota', 'fail', 'quota unavailable', q.error);
   else {
@@ -895,6 +922,7 @@ export async function main(argv) {
       console.log(prune(cfg, { keep: k, dryRun: Boolean(values['dry-run']), idleDays: idle }));
       return EXIT.ok;
     }
+    case 'guard': console.log(guardCmd(cfg, positionals[0])); return EXIT.ok;
     case 'skill': console.log(skill(cfg, positionals[0], { agent: values.agent ?? 'claude', instructions: Boolean(values.instructions), project: values.project ? path.resolve(values.repo ?? '.') : null })); return EXIT.ok;
     case 'cancel': {
       const lock = readLock(cfg, checkName(values.session));

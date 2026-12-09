@@ -7,7 +7,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { redact } from './agy.mjs';
 
-export function buildPrompt({ mode, task, turn, isolation = 'direct', omittedCount, refreshedFiles, adoptedFrom, verifyFeedback, sandbox = false, repoVerify = null, repoAutoVerify = false }) {
+export function buildPrompt({ mode, task, turn, isolation = 'direct', omittedCount, refreshedFiles, adoptedFrom, verifyFeedback, sandbox = false, guard = false, repoVerify = null, repoAutoVerify = false }) {
   const direct = isolation === 'direct';
   const lines = [
     'You are an engineering agent collaborating with another agent (Claude), which delegated this task to you and will review your report.',
@@ -27,6 +27,7 @@ export function buildPrompt({ mode, task, turn, isolation = 'direct', omittedCou
   // Usage data: most rework came from tests that never ran because of sandbox limits. Say so up front,
   // so Gemini reports the blocker instead of burning the turn on workarounds.
   if (sandbox) lines.push('SANDBOX: your terminal commands run in a sandbox with no network access; writing to git-ignored paths (node_modules, dist, build caches) or outside the project may fail. Do not install dependencies or retry such failures: record the exact error in "uncertainties" and mark those tests "not_run"; the reviewer runs them natively. Some tests HANG here instead of failing: the sandbox blocks loopback connections (on Windows even socket.socketpair() in Python waits forever), so anything that opens local sockets or an event loop hangs (web test clients such as FastAPI/Starlette TestClient, asyncio, local servers, browsers). Run tests file by file; if one shows no progress for about 3 minutes, stop it and never run it again in this turn (not alone, not combined, not with other flags): mark it "not_run" with "hung in sandbox", keep working on the rest, and finish.');
+  if (guard) lines.push('FORBIDDEN (a guard blocks these commands; do not look for another way to do them): git push, reset --hard, clean, restore or checkout that discard changes, deleting branches or stashes, rebasing or rewriting history; removing Docker volumes or pruning; resetting or dropping databases; deleting anything outside the workspace, the workspace root or .git; publishing packages, deploying, changing GitHub state; reading credential files in the home directory. If the task needs one of them, stop and say so in "uncertainties".');
   if (repoVerify && mode === 'write') lines.push(`PROJECT CHECK: the reviewer will run \`${repoVerify}\` after your turn. Run it (or the relevant subset) yourself before finishing when the sandbox allows it, and report it in "tests".${repoAutoVerify ? ' It also runs automatically outside the sandbox when your turn ends, so do not wait on tests that hang here.' : ''}`);
   if (adoptedFrom) lines.push(`This conversation continues earlier work that referred to ${adoptedFrom}. That location is not available now: the same repository is in your current directory; use relative paths.`);
   if (omittedCount) lines.push(`${omittedCount} files were omitted from the snapshot (sensitive or too large); list in .agy-delegate/omitted.txt. Do not try to locate them elsewhere.`);
