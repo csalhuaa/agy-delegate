@@ -9,6 +9,11 @@
   which case applied. Only `always-proceed` with the sandbox off runs commands natively.
 
 ### Added
+- Command guard: `agy-delegate guard install|uninstall|status` (also run by `setup`) adds an agy `PreToolUse` hook
+  that blocks destructive or outward-facing commands in delegated turns (git push/reset --hard/clean, Docker
+  volumes, database drops, deletes outside the workspace, publishing, deploys, `gh` writes, credential files),
+  in any permission mode. It does nothing in your own agy sessions. Rules are configurable (`guard.extraRules`,
+  `guard.disable`); Gemini is told what is forbidden, the report lists blocked commands and `doctor` checks it.
 - README: "Running Gemini's commands natively", the opt-in user setting for that and its trade-off (no command
   reviewer); SECURITY and ARCHITECTURE updated to match.
 

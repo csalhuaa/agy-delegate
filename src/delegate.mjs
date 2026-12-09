@@ -11,6 +11,7 @@ import { repoRoot, treeSnapshot, treeChanges, treeDiffEntries, gitState, revertT
 import { buildPrompt, extractReport, verifyReport, renderCompact } from './report.mjs';
 import { selectModel, normalizeKind, labelFamily, queryUsage, quotaCheck, quotaDelta, QUOTA_ERROR_RE } from './models.mjs';
 import { loadRepoConfig, REPO_CONFIG } from './repoconfig.mjs';
+import { guardConfig, guardStatus, GUARD_ENV } from './guard.mjs';
 import {
   BridgeError, EXIT, UUID_RE, checkName, loadSession, saveSession, acquireLock, activeTurns, newRunId, appendLedger, writeJsonAtomic,
 } from './store.mjs';
@@ -357,11 +358,25 @@ export async function delegate(cfg, opts) {
       try { refreshedFiles = treeDiffEntries(session.root, session.lastPostTree, preTree).map((e) => e.path); } catch { refreshedFiles = ['(could not be computed)']; }
     }
     // La verificación solo vale para el código exacto que se verificó.
+    // Command guard (agy PreToolUse hook): this turn's rules, and the marker that makes the hook act on this
+    // process only (the user's own agy sessions stay unguarded).
+    let guard = null;
+    try { guard = guardConfig(cfg.profiles); } catch (e) { throw new BridgeError('bad_guard_config', `profiles.json guard: ${/** @type {Error} */ (e).message}`, EXIT.usage); }
+    let guardActive = false;
+    if (guard.enabled) {
+      const rulesFile = path.join(runDir, 'guard-rules.json');
+      writeJsonAtomic(rulesFile, { rules: guard.rules, credentialPaths: guard.credentialPaths, checks: guard.checks, home: cfg.userHome, workspaces: [session.ws], platform: process.platform });
+      env[GUARD_ENV] = rulesFile;
+      const st = guardStatus(cfg);
+      guardActive = st.installed;
+      if (!st.installed && !terminalIsolated(cfg, mode)) warnings.push(`command guard not installed: with no terminal isolation nothing blocks destructive commands (git push, docker volumes, deleting outside the repo...). Run: agy-delegate guard install`);
+      else if (st.installed && !st.current) warnings.push(`the command guard hook in ${st.file} points to another agy-delegate copy (${st.command}); run: agy-delegate guard install`);
+    }
     const verifyFeedback = turn > 1 && session.lastVerify && (!session.lastVerify.tree || session.lastVerify.tree === preTree) ? session.lastVerify : null;
     const prompt = buildPrompt({
       mode, task: opts.task, turn, isolation: session.isolation, omittedCount: session.snapshot?.omitted ?? 0, refreshedFiles,
       adoptedFrom: !direct && session.adopted && turn === 1 ? session.repo : null, verifyFeedback,
-      sandbox: terminalIsolated(cfg, mode), repoVerify: repoCfg.verify, repoAutoVerify: Boolean(repoCfg.autoVerify),
+      sandbox: terminalIsolated(cfg, mode), guard: guardActive, repoVerify: repoCfg.verify, repoAutoVerify: Boolean(repoCfg.autoVerify),
     });
     if (prompt.length > limits.maxPromptChars) throw new BridgeError('prompt_too_long', `The prompt has ${prompt.length} characters (max ${limits.maxPromptChars}). Put long context in a file in the repository and reference it.`, EXIT.usage);
     const settingsPath = path.join(runDir, 'agy-settings.json');
@@ -524,6 +539,10 @@ export async function delegate(cfg, opts) {
     if (model_.verified && (!model_.familyMatch || !model_.variantMatch)) warnings.push(`the log confirms ${model_.actual}, not the requested model (${model}): the result comes from that model`);
     if (log.toolPermission && log.toolPermission !== profile.settings.toolPermission && status === 'completed') warnings.push(`unexpected effective permission: ${log.toolPermission}`);
     const sandbox = sandboxEnabled(cfg);
+    // Commands the guard denied during the turn (the hook logs them next to this turn's rules).
+    const guardLog = path.join(runDir, 'guard.log');
+    const guardBlocked = fs.existsSync(guardLog) ? fs.readFileSync(guardLog, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean) : [];
+    if (guardBlocked.length) warnings.push(`the command guard blocked ${guardBlocked.length} command(s): ${guardBlocked.slice(0, 3).map((b) => `${b.id}: ${String(b.command).slice(0, 80)}`).join(' | ')}${guardBlocked.length > 3 ? ' …' : ''}`);
     if (!terminalIsolated(cfg, mode)) warnings.push(`no terminal isolation (sandbox off, toolPermission always-proceed): Gemini's commands ran natively and unreviewed, with this user's access to the machine${log.sandbox ? ' (but the log shows the sandbox was enabled)' : ''}`);
     else if (!sandbox) warnings.push(`sandbox not requested, but toolPermission ${profile.settings.toolPermission} still isolates terminal commands (local connections blocked); only always-proceed runs them natively`);
     // A copy does not protect linked paths: the link lives inside the workspace (Auto writes there without
@@ -552,7 +571,7 @@ export async function delegate(cfg, opts) {
       kind: kind ?? null, repo: session.repo, ws: session.ws, conversationId, convDbBytes,
       newConversation: !resuming, status, error, warnings, model: model_, effectivePermission: log.toolPermission, sandbox: { requested: sandbox, effective: log.sandbox },
       wallMs: res.wallMs, exitCode: res.exitCode, abortReason: res.abortReason ?? null,
-      quota: quotaBefore ? { before: quotaBefore, after: quotaAfter, delta, state: quotaState } : null, snapshotOmitted: session.snapshot?.omitted ?? 0,
+      quota: quotaBefore ? { before: quotaBefore, after: quotaAfter, delta, state: quotaState } : null, guard: { active: guardActive, blocked: guardBlocked }, snapshotOmitted: session.snapshot?.omitted ?? 0,
       agyReported: result ? { status: result.status, finished_reason: result.finished_reason ?? null, duration_seconds: result.duration_seconds ?? null, num_turns: result.num_turns ?? null, usage: result.usage ?? null, turnUsage: stream.turnUsage ?? null } : null,
       toolCallCount: stream.toolCalls.length, toolCalls: stream.toolCalls, streamEvents: stream.events, report, reportIssues, verification, verifyCmd,
       changes: { files: changes.files, stat: changes.stat, turnPatch: changes.turnPatch, cumulativePatch: patch },

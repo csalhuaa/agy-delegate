@@ -93,6 +93,16 @@ also removes agy's command reviewer: commands run unreviewed with your user's ac
 your own `always-proceed` use of agy. The default stays isolated; `terminalIsolated()` decides whether Gemini gets
 the sandbox warning and the report says which case applied.
 
+**Command guard.** agy ignores `permissions.deny` `command(...)` rules with `always-proceed` (measured: a denied
+`git log` still ran). A `PreToolUse` hook answering `{"decision":"deny"}` blocks the call in any mode, so
+`src/guard.mjs` is installed once in agy's shared `~/.gemini/config/hooks.json`. Because that file also applies to
+the user's own agy sessions, the hook does nothing unless `AGY_DELEGATE_GUARD` is set: the bridge sets it, for its
+own agy process only, to the turn's rules file (rules from `profiles.json` plus the workspace and home paths). A
+denied call is logged next to the rules and shown in the report; missing rules fail closed. Two checks are code
+rather than patterns: deletes are resolved against the workspace (outside, the root itself, `.git`, or an
+unresolvable variable are denied), and credential paths are matched only under the home directory, so a project's
+`.npmrc` stays readable.
+
 Bridge overhead per turn: two tree snapshots (0.4-0.6 s each on a 5,000-file repository) and one `/usage` query
 (~5 s; the post-turn answer is reused as the next pre-turn check for 10 minutes).
 

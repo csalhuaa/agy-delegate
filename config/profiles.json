@@ -75,5 +75,99 @@
     "maxPromptChars": 24000,
     "maxFileBytes": 1048576,
     "maxSnapshotBytes": 314572800
+  },
+  "guard": {
+    "_comment": "Command guard for delegated turns (agy PreToolUse hook, installed with 'agy-delegate guard install'; it does nothing in your own agy sessions). Blocks destructive or outward-facing commands even with toolPermission always-proceed, where agy ignores permissions.deny command rules. It guards against mistakes, not an adversary. Built-in checks: 'delete-outside-workspace' (rm/del/Remove-Item... targeting paths outside the workspace, the workspace root, .git, or an unresolvable variable) and 'home-credentials' (commands naming credentialPaths under the home directory). Add your own with extraRules [{id, pattern (JS regex, case-insensitive), reason}]; turn any rule or check off by id in disable.",
+    "enabled": true,
+    "credentialPaths": [
+      ".ssh",
+      ".aws",
+      ".azure",
+      ".kube",
+      ".docker",
+      ".git-credentials",
+      ".npmrc",
+      ".netrc",
+      ".gnupg",
+      ".config/gh",
+      ".config/gcloud",
+      ".gemini/oauth_creds.json",
+      ".gemini/google_accounts.json",
+      ".claude/.credentials.json"
+    ],
+    "extraRules": [],
+    "disable": [],
+    "rules": [
+      {
+        "id": "git-push",
+        "pattern": "\\bgit\\b[^|&;\\n]*\\bpush\\b",
+        "reason": "pushing to a remote is up to the user"
+      },
+      {
+        "id": "git-reset-hard",
+        "pattern": "\\bgit\\b[^|&;\\n]*\\breset\\b[^|&;\\n]*--(hard|merge|keep)\\b",
+        "reason": "a hard reset discards uncommitted work"
+      },
+      {
+        "id": "git-clean",
+        "pattern": "\\bgit\\b[^|&;\\n]*\\bclean\\b[^|&;\\n]*\\s-[a-z]*[fx]",
+        "reason": "git clean deletes untracked files, possibly the user's"
+      },
+      {
+        "id": "git-discard",
+        "pattern": "\\bgit\\b[^|&;\\n]*\\b(restore\\b|checkout\\b[^|&;\\n]*(\\s--(\\s|$)|\\s\\.(\\s|$)|\\s-f\\b|--force))",
+        "reason": "restore/checkout of files discards uncommitted changes"
+      },
+      {
+        "id": "git-branch-delete",
+        "pattern": "\\bgit\\b[^|&;\\n]*\\bbranch\\b[^|&;\\n]*(\\s-[a-z]*d\\b|--delete)",
+        "reason": "deleting branches is up to the user"
+      },
+      {
+        "id": "git-stash-drop",
+        "pattern": "\\bgit\\b[^|&;\\n]*\\bstash\\s+(drop|clear|pop)\\b",
+        "reason": "dropping or popping stashes can lose the user's work"
+      },
+      {
+        "id": "git-history",
+        "pattern": "\\bgit\\b[^|&;\\n]*\\b(rebase|filter-branch|filter-repo|update-ref|replace)\\b|\\bgit\\b[^|&;\\n]*\\breflog\\s+(expire|delete)|\\bgit\\b[^|&;\\n]*\\bgc\\b[^|&;\\n]*--prune",
+        "reason": "rewriting git history or refs is up to the user"
+      },
+      {
+        "id": "docker-data",
+        "pattern": "\\bdocker(-compose)?\\b[^|&;\\n]*(\\b(down|rm)\\b[^|&;\\n]*(\\s-v\\b|--volumes)|\\bvolume\\s+(rm|prune)\\b|\\b(system|image|container|builder)\\s+prune\\b)",
+        "reason": "removing Docker volumes or pruning deletes local data"
+      },
+      {
+        "id": "db-destroy",
+        "pattern": "\\bprisma\\b[^|&;\\n]*\\b(migrate\\s+reset|db\\s+push[^|&;\\n]*--(force-reset|accept-data-loss))|\\b(dropdb|dropuser)\\b|\\bdrop\\s+(database|schema)\\b",
+        "reason": "destroying a database is up to the user"
+      },
+      {
+        "id": "publish",
+        "pattern": "\\b(npm|pnpm|yarn|bun)\\b[^|&;\\n]*\\bpublish\\b|\\bnpm\\s+(unpublish|deprecate|dist-tag)\\b|\\bcargo\\s+publish\\b|\\btwine\\s+upload\\b|\\bgem\\s+push\\b|\\bpoetry\\s+publish\\b",
+        "reason": "publishing packages is up to the user"
+      },
+      {
+        "id": "deploy",
+        "pattern": "\\bvercel\\b[^|&;\\n]*(--prod\\b|\\b(deploy|promote|rollback|rm|remove)\\b)|\\b(netlify|firebase|flyctl|fly|heroku|wrangler|railway|amplify)\\b[^|&;\\n]*\\b(deploy|publish|destroy|delete|up)\\b|\\bterraform\\b[^|&;\\n]*\\b(apply|destroy|import)\\b|\\bkubectl\\b[^|&;\\n]*\\b(apply|delete|create|replace|patch|scale|rollout|drain|cordon)\\b|\\bhelm\\b[^|&;\\n]*\\b(install|upgrade|uninstall|delete|rollback)\\b|\\b(aws|gcloud|az)\\b[^|&;\\n]*\\b(deploy|delete|remove|create|update|put|set)\\b",
+        "reason": "deploying or changing cloud resources is up to the user"
+      },
+      {
+        "id": "github-write",
+        "pattern": "\\bgh\\b[^|&;\\n]*\\b(create|merge|close|delete|edit|comment|review|reopen|ready|lock|transfer|archive|rename|upload|cancel|rerun|enable|disable|sync)\\b|\\bgh\\s+(secret|variable|auth)\\b|\\bgh\\s+api\\b[^|&;\\n]*(\\s-X\\b|--method\\b|\\s-[fF]\\s|--field\\b|--raw-field\\b|--input\\b)",
+        "reason": "changing GitHub state is up to the user"
+      },
+      {
+        "id": "credential-dump",
+        "pattern": "\\bgit\\s+credential(-[a-z]+)?\\s+(fill|get)\\b|\\bgh\\s+auth\\s+token\\b|\\bsecurity\\s+find-(generic|internet)-password\\b|\\bcmdkey\\b|\\bvault\\s+(read|kv\\s+get)\\b",
+        "reason": "reading stored credentials is off limits"
+      },
+      {
+        "id": "system",
+        "pattern": "(^|[;&|(]\\s*)(sudo\\s+)?(shutdown|reboot|halt|poweroff|format\\s+[a-z]:|diskpart|bcdedit|mkfs(\\.[a-z0-9]+)?|dd\\s+[^|&;\\n]*of=/dev/)|\\b(Stop-Computer|Restart-Computer|Format-Volume|Clear-Disk)\\b|\\breg\\s+delete\\b|\\bRemove-ItemProperty\\b",
+        "reason": "system-level commands are off limits"
+      }
+    ]
   }
 }
