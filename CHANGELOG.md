@@ -1,6 +1,18 @@
 # Changelog
 
-## 0.2.1 (unreleased)
+## Unreleased
+
+### Fixed
+- Turning the sandbox off (`sandbox.enabled: false`, `AGY_DELEGATE_SANDBOX=0`) was documented as removing the
+  isolation, but with `toolPermission: request-review` agy still isolates terminal commands (local connections fail
+  with `EACCES`, measured with agy 1.5.21). Gemini now keeps the sandbox warning in that case, and the report says
+  which case applied. Only `always-proceed` with the sandbox off runs commands natively.
+
+### Added
+- README: "Running Gemini's commands natively", the opt-in user setting for that and its trade-off (no command
+  reviewer); SECURITY and ARCHITECTURE updated to match.
+
+## 0.2.1 (2026-12-02)
 
 ### Added
 - `repo-config`: writes `.agy-delegate.json`, detecting the test command (npm/pnpm/yarn/bun, pytest with the

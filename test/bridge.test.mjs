@@ -768,7 +768,19 @@ describe('V1: sandbox, rendimiento y skill', () => {
     assert.ok(!a.argv.includes('--sandbox'));
     assert.equal(a.settings.enableTerminalSandbox, false);
     assert.equal(a.settings.toolPermission, 'request-review', 'sin sandbox no se relajan los permisos');
-    assert.match(off.out, /sandbox not requested \(config\): Auto may enable it/);
+    assert.match(off.out, /sandbox not requested, but toolPermission request-review still isolates terminal commands/);
+    // request-review still isolates the terminal (measured, agy 1.5.21): Gemini keeps the sandbox warning.
+    const promptOf = () => fs.readFileSync(path.join(sb.state, 'runs', lastRun(sb).runId, 'prompt.txt'), 'utf8');
+    assert.match(promptOf(), /^SANDBOX: /m);
+    // always-proceed with the sandbox off: commands run natively; no sandbox warning to Gemini, and the report says so.
+    fs.mkdirSync(path.join(sb.root, 'config'), { recursive: true });
+    fs.writeFileSync(path.join(sb.root, 'config', 'profiles.json'), JSON.stringify({ read: { settings: { toolPermission: 'always-proceed' } } }));
+    const free = cli(sb, ['start', '--repo', sb.repo, '--task', 'x'], { AGY_DELEGATE_SANDBOX: '0', FAKE_AGY_REPORT: goodReport() });
+    fs.rmSync(path.join(sb.root, 'config', 'profiles.json'));
+    assert.equal(free.code, 0, free.out + free.err);
+    assert.equal(args(sb).settings.toolPermission, 'always-proceed');
+    assert.match(free.out, /no terminal isolation \(sandbox off, toolPermission always-proceed\)/);
+    assert.doesNotMatch(promptOf(), /^SANDBOX: /m);
     assert.match(off.out, /--link deps: WRITABLE link to the original/);
     const linkedOn = cli(sb, ['start', '--repo', sb.repo, '--isolation', 'copy', '--task', 'x', '--link', 'deps'], { FAKE_AGY_REPORT: goodReport() });
     assert.equal(cli(sb, ['start', '--repo', sb.repo, '--task', 'x', '--link', 'deps']).code, 2, '--link solo con --isolation copy');

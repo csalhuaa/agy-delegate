@@ -170,7 +170,8 @@ local sockets or an event loop (FastAPI/Starlette `TestClient`, asyncio, local s
 instead of failing, whether the workspace is the main checkout or a git worktree; the turn then waits until agy stops it. Gemini is told to stop such a test and leave it to you, and when
 agy stops a turn the report names the commands that never finished. For repositories with this kind of test, set
 `verify` with `autoVerify: true`: the bridge then runs the suite natively right after each write turn (also after a
-timeout), and Gemini is told not to wait on tests that hang:
+timeout), and Gemini is told not to wait on tests that hang (or let Gemini run them itself: see "Running
+Gemini's commands natively"):
 
 ```bash
 agy-delegate repo-config --auto-verify        # or: --verify "<your test command>" --auto-verify
@@ -194,7 +195,7 @@ Human-facing output is available in Spanish with `AGY_DELEGATE_LANG=es`; agent-f
 - Gemini runs in agy's **Auto mode with `request-review`** and the **terminal sandbox**: it edits inside the
   workspace and runs commands in the sandbox; anything destructive or outside the project needs approval, which
   is denied when headless, ending the turn (fail closed). The sandbox keeps `.git` read-only, so Gemini cannot
-  commit or move HEAD.
+  commit or move HEAD. This is the default; you can opt out (see "Running Gemini's commands natively").
 - The only extra rule denies **reading credential stores in your home directory** (`.ssh`, `.aws`, `.gnupg`,
   `.npmrc`, cloud CLI configs, OS keychains...), per platform. Project files, including `.env`, stay readable,
   as in your normal Antigravity use.
@@ -225,7 +226,7 @@ account e-mail; do not share run folders without checking them.
 | `AGY_DELEGATE_STATE` | State directory (sessions, runs, ledger). |
 | `AGY_DELEGATE_LANG` | `es` for Spanish human output. |
 | `AGY_DELEGATE_SESSION_TTL_DAYS` | Days of inactivity after which an unclosed session is closed automatically (default 7, `0` disables). |
-| `AGY_DELEGATE_SANDBOX` | `0` to request no terminal sandbox (see the caveat in ARCHITECTURE.md). |
+| `AGY_DELEGATE_SANDBOX` | `0` to request no terminal sandbox. Alone it does not remove the isolation: see "Running Gemini's commands natively". |
 | `AGY_DELEGATE_AGY_CMD` | JSON array overriding the agy command (testing). |
 
 Exit codes: 0 ok · 1 error · 2 usage · 3 agy (incl. `permission_denied`) · 4 timeout · 5 cancelled ·
@@ -248,9 +249,30 @@ merged over the package defaults (`config/` in the package), and `init` keeps th
 | `models.json` · `defaults` | `{ "read": "standard", "write": "standard" }` | Tier when no kind is given. |
 | `profiles.json` · `limits.timeoutSec`, `limits.timeoutByKind` | 900 s; per kind | Turn timeout (`--timeout` and the repository's `timeoutSec` take precedence). |
 | `profiles.json` · `limits.maxTurnsPerSession`, `limits.maxConsecutiveBad` | `12`, `2` | Safety caps for a session and for correction loops. |
-| `profiles.json` · `sandbox.enabled` | `true` | agy's terminal sandbox for Gemini's commands. |
+| `profiles.json` · `sandbox.enabled` | `true` | agy's terminal sandbox for Gemini's commands. Turning it off alone does not remove the isolation (see below). |
+| `profiles.json` · `read.settings.toolPermission`, `write.settings.toolPermission` | `request-review` | `always-proceed` (with the sandbox off) runs Gemini's commands natively and unreviewed. |
 
 Per-repository settings (`verify`, `autoVerify`, `timeoutSec`) live in `.agy-delegate.json` (see above).
+
+### Running Gemini's commands natively
+
+By default Gemini's terminal commands are isolated: local connections (localhost, test clients, browsers),
+writes to git-ignored paths and the network are blocked, and each command takes ~5-8 s. Turning the sandbox off is
+not enough: with `toolPermission: request-review` agy still isolates commands (measured with agy 1.5.21). To let
+Gemini run tests with databases or local servers, use localhost and browsers, and install dependencies, as in your
+own `always-proceed` use of agy, put this in `profiles.json` in your config directory:
+
+```json
+{
+  "sandbox": { "enabled": false },
+  "read":  { "settings": { "toolPermission": "always-proceed" } },
+  "write": { "settings": { "toolPermission": "always-proceed" } }
+}
+```
+
+The trade-off: agy's command reviewer is off too, so Gemini's commands run unreviewed with your user's access to
+the machine (including files outside the project; the deny rules only cover agy's file-reading tool). Each turn is
+still a revertible diff and the report lists the commands that ran and warns that there was no isolation.
 
 ## Status
 

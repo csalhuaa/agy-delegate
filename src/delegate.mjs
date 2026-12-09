@@ -4,7 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { sanitizedEnv, normalizePath, samePath } from './config.mjs';
-import { buildAgySettings, outsideWorkspacePaths, sandboxEnabled, agyFlags } from './permissions.mjs';
+import { buildAgySettings, outsideWorkspacePaths, sandboxEnabled, terminalIsolated, agyFlags } from './permissions.mjs';
 import { runAgy, parseAgyLog, parseStream, isGeminiLabel, excerpt, redact } from './agy.mjs';
 import { createSnapshot, fingerprint, diffFingerprints, captureTurnChanges, gitPrefix, BRIDGE_DIR } from './snapshot.mjs';
 import { repoRoot, treeSnapshot, treeChanges, treeDiffEntries, gitState, revertTurn, saveRevertData } from './tree.mjs';
@@ -361,7 +361,7 @@ export async function delegate(cfg, opts) {
     const prompt = buildPrompt({
       mode, task: opts.task, turn, isolation: session.isolation, omittedCount: session.snapshot?.omitted ?? 0, refreshedFiles,
       adoptedFrom: !direct && session.adopted && turn === 1 ? session.repo : null, verifyFeedback,
-      sandbox: sandboxEnabled(cfg), repoVerify: repoCfg.verify, repoAutoVerify: Boolean(repoCfg.autoVerify),
+      sandbox: terminalIsolated(cfg, mode), repoVerify: repoCfg.verify, repoAutoVerify: Boolean(repoCfg.autoVerify),
     });
     if (prompt.length > limits.maxPromptChars) throw new BridgeError('prompt_too_long', `The prompt has ${prompt.length} characters (max ${limits.maxPromptChars}). Put long context in a file in the repository and reference it.`, EXIT.usage);
     const settingsPath = path.join(runDir, 'agy-settings.json');
@@ -524,7 +524,8 @@ export async function delegate(cfg, opts) {
     if (model_.verified && (!model_.familyMatch || !model_.variantMatch)) warnings.push(`the log confirms ${model_.actual}, not the requested model (${model}): the result comes from that model`);
     if (log.toolPermission && log.toolPermission !== profile.settings.toolPermission && status === 'completed') warnings.push(`unexpected effective permission: ${log.toolPermission}`);
     const sandbox = sandboxEnabled(cfg);
-    if (!sandbox) warnings.push(`sandbox not requested (config): Auto may enable it on its own (agy docs), so the actual isolation is not guaranteed either way${log.sandbox ? ' (the log shows it was enabled)' : ''}`);
+    if (!terminalIsolated(cfg, mode)) warnings.push(`no terminal isolation (sandbox off, toolPermission always-proceed): Gemini's commands ran natively and unreviewed, with this user's access to the machine${log.sandbox ? ' (but the log shows the sandbox was enabled)' : ''}`);
+    else if (!sandbox) warnings.push(`sandbox not requested, but toolPermission ${profile.settings.toolPermission} still isolates terminal commands (local connections blocked); only always-proceed runs them natively`);
     // A copy does not protect linked paths: the link lives inside the workspace (Auto writes there without
     // asking) and points to the original; those changes show up neither in the patch nor in the fingerprint.
     if (session.links?.length) warnings.push(`--link ${session.links.join(', ')}: WRITABLE link to the original, outside the copy's protection; its changes are not in the patch`);

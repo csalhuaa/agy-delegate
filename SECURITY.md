@@ -16,6 +16,9 @@ It does **not** sandbox Gemini beyond what agy provides. In particular:
 - Gemini can read project files, including `.env`, as in normal Antigravity use.
 - Auto mode can read files outside the workspace that are not denied.
 - `autoVerify` (opt-in per repository) runs code Gemini just wrote natively, outside agy's sandbox, before review.
+- If you set `toolPermission: always-proceed` with the sandbox off (opt-in, in your user config), Gemini's commands
+  run natively and unreviewed with your user's access to the machine; the credential deny rules then only cover
+  agy's file-reading tool, not the terminal.
 - Redaction is best effort.
 
 ## Reporting a vulnerability
