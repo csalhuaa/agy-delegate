@@ -127,7 +127,7 @@ export function buildPolicy(basePolicy, models, usageGroupNames) {
     else missing.push(name);
   }
   for (const name of missing) {
-    const donor = ['standard', 'deep', 'light'].find((d) => tiers[d] && !tiers[d].borrowedFrom);
+    const donor = ['standard', 'strong', 'deep', 'light'].find((d) => tiers[d] && !tiers[d].borrowedFrom);
     if (!donor) continue;
     const t = basePolicy.tiers[name];
     tiers[name] = { model: tiers[donor].model, why: `${t.why} (no candidate in your plan: uses the ${donor} tier's model)`, candidates: t.candidates ?? [], borrowedFrom: donor };

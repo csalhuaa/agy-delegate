@@ -13,10 +13,13 @@ function family(policy, modelId) {
   return null;
 }
 
-/** Grupo de cuota al que pertenece una etiqueta del log de agy ("Gemini 4 Hydrogen (Medium)"). */
+// agy 1.6 dropped the version from labels ("Gemini 4 Neon" → "Gemini Neon"): compare without it.
+const normLabel = (s) => s.toLowerCase().replace(/^gemini\s+\d+(?:\.\d+)?\s+/, 'gemini ');
+
+/** Grupo de cuota al que pertenece una etiqueta del log de agy ("Gemini 4 Hydrogen (Medium)", "Gemini Neon (Medium)"). */
 export function labelFamily(policy, label) {
   for (const [group, g] of Object.entries(policy.groups)) {
-    for (const f of g.families) if (label.toLowerCase().startsWith(f.label.toLowerCase())) return { group, ...f };
+    for (const f of g.families) if (normLabel(label).startsWith(normLabel(f.label))) return { group, ...f };
   }
   return null;
 }

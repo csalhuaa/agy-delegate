@@ -3,6 +3,14 @@
 ## Unreleased
 
 ### Fixed
+- agy 1.6.1 dropped the version from model labels in its log ("Gemini Neon (Medium)" instead of "Gemini 4 Neon
+  (Medium)"), so every turn was aborted with `integrity_error: model_group_mismatch` before doing any work. Labels
+  are now compared without the version. agy 1.5.19–1.6.1 are marked as tested.
+
+### Changed
+- Gemini Helium (successor of Hydrogen, half Neon's price per token) is now the light and standard model on plans
+  that have it; a new `strong` tier keeps Neon Medium for reviews (`review` → strong), and `deep` stays Neon
+  High. Run `agy-delegate init` to apply it to your plan.
 - Turning the sandbox off (`sandbox.enabled: false`, `AGY_DELEGATE_SANDBOX=0`) was documented as removing the
   isolation, but with `toolPermission: request-review` agy still isolates terminal commands (local connections fail
   with `EACCES`, measured with agy 1.5.21). Gemini now keeps the sandbox warning in that case, and the report says
