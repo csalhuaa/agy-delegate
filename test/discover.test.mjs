@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseModelList, resolvePattern, assignGroups, buildPolicy } from '../src/discover.mjs';
+import { labelFamily } from '../src/models.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BASE = JSON.parse(fs.readFileSync(path.join(HERE, '..', 'config', 'models.json'), 'utf8'));
@@ -54,7 +55,7 @@ test('buildPolicy (plan Pro): reproduce los tiers actuales y conserva el ritmo d
   const { policy, notes, ok } = buildPolicy(BASE, parseModelList(PRO_LIST), PRO_GROUPS);
   assert.ok(ok);
   assert.deepEqual(Object.fromEntries(Object.entries(policy.tiers).map(([k, t]) => [k, t.model])),
-    { light: 'gemini-3.8-flash-high', standard: 'gemini-4-neon-medium', deep: 'gemini-4-neon-high', argon: 'gemini-4-argon-medium' });
+    { light: 'gemini-3.8-flash-high', standard: 'gemini-4-neon-medium', strong: 'gemini-4-neon-medium', deep: 'gemini-4-neon-high', argon: 'gemini-4-argon-medium' });
   assert.deepEqual(policy.fallback, { gemini: 'argon' });
   assert.deepEqual(policy.groups.argon.pace, BASE.groups.argon.pace);
   assert.deepEqual(notes, []);
@@ -67,7 +68,7 @@ test('buildPolicy (free plan: Hydrogen + Flash): Hydrogen for standard and deep,
   const { policy, ok } = buildPolicy(BASE, parseModelList(list), ['Gemini Models']);
   assert.ok(ok);
   assert.deepEqual(Object.fromEntries(Object.entries(policy.tiers).map(([k, t]) => [k, t.model])),
-    { light: 'gemini-3.8-flash-high', standard: 'gemini-4-hydrogen-medium', deep: 'gemini-4-hydrogen-high' });
+    { light: 'gemini-3.8-flash-high', standard: 'gemini-4-hydrogen-medium', strong: 'gemini-4-hydrogen-high', deep: 'gemini-4-hydrogen-high' });
   assert.deepEqual(policy.fallback, {});
 });
 
@@ -77,8 +78,19 @@ test('buildPolicy (agy 1.5.21: Neon + Carbon + Hydrogen, sin Flash): Hydrogen pa
   const { policy, ok, notes } = buildPolicy(BASE, parseModelList(list), ['Gemini Models']);
   assert.ok(ok);
   assert.deepEqual(Object.fromEntries(Object.entries(policy.tiers).map(([k, t]) => [k, t.model])),
-    { light: 'gemini-4-hydrogen-medium', standard: 'gemini-4-neon-medium', deep: 'gemini-4-neon-high' });
+    { light: 'gemini-4-hydrogen-medium', standard: 'gemini-4-neon-medium', strong: 'gemini-4-neon-medium', deep: 'gemini-4-neon-high' });
   assert.ok(!notes.some((n) => /no candidate available; uses/.test(n)), 'light no se presta de standard');
+});
+
+test('buildPolicy (agy 1.6.1: Helium sin versión en el id): Helium para light y standard, Neon para strong y deep', () => {
+  const list = [['gemini-4-neon', 'Gemini Neon'], ['gemini-4-carbon', 'Gemini Carbon'], ['gemini-helium', 'Gemini Helium'], ['gemini-4-hydrogen', 'Gemini Hydrogen']]
+    .flatMap(([id, label]) => ['xhigh', 'high', 'medium', 'low'].map((v) => `${id}-${v}\t${label} (${v[0].toUpperCase()}${v.slice(1)})`)).join('\n');
+  const { policy, ok } = buildPolicy(BASE, parseModelList(list), ['Gemini Models']);
+  assert.ok(ok);
+  assert.deepEqual(Object.fromEntries(Object.entries(policy.tiers).map(([k, t]) => [k, t.model])),
+    { light: 'gemini-helium-medium', standard: 'gemini-helium-high', strong: 'gemini-4-neon-medium', deep: 'gemini-4-neon-high' });
+  // Las etiquetas del log de agy 1.6 no llevan versión: deben caer igual en el grupo Gemini.
+  for (const l of ['Gemini Neon (Medium)', 'Gemini 4 Neon (Medium)', 'Gemini Helium (High)', 'Gemini Hydrogen (Low)']) assert.equal(labelFamily(policy, l)?.group, 'gemini', l);
 });
 
 test('buildPolicy (plan solo Flash): tiers prestados, sin Argon ni fallback', () => {

@@ -8,6 +8,7 @@
         { "prefix": "gemini-4-neon-", "label": "Gemini 4 Neon" },
         { "prefix": "gemini-4-hydrogen-", "label": "Gemini 4 Hydrogen" },
         { "prefix": "gemini-4-carbon-", "label": "Gemini 4 Carbon" },
+        { "prefix": "gemini-helium-", "label": "Gemini Helium" },
         { "prefix": "gemini-3.8-flash-", "label": "Gemini 3.8 Flash" }
       ]
     },
@@ -27,25 +28,30 @@
       ]
     }
   },
-  "_hydrogen": "gemini-4-hydrogen-* costs half of Neon per token: it is the light tier when the plan has no Flash, and the standard/deep model on plans without Neon (e.g. the free plan).",
+  "_helium": "gemini-helium-* (December 2026, successor of Hydrogen) costs half of Neon per token ($1.50/$7.50 vs $3/$15 per 1M) and uses fewer tokens than Hydrogen: it is the light and standard model. Neon stays for reviews (strong) and architecture (deep), where a stronger, less error-prone model pays off. Hydrogen is the fallback when the plan has no Helium.",
   "_carbon": "gemini-4-carbon-* is never a tier candidate: since December 2026 it costs more per token than Neon (in: $4 vs $3, out: $20 vs $15 per 1M). Use it only with an explicit --model.",
   "_excluded": "Orchestrator (gemini-pro-orchestrator-*) is excluded: it splits work across subagents and models, so its cost and effective model are less predictable and verifiable.",
   "_candidates": "`agy-delegate init` resolves each tier to the first candidate available in your plan ('*' = version, the highest wins) and writes the result to your user config. 'model' is the default without init. fallbackOnly: a separate-quota tier used only explicitly or as an authorized fallback.",
   "tiers": {
     "light": {
-      "model": "gemini-3.8-flash-high",
-      "candidates": ["gemini-*-flash-high", "gemini-*-flash-medium", "gemini-*-hydrogen-medium"],
+      "model": "gemini-helium-medium",
+      "candidates": ["gemini-helium-medium", "gemini-*-helium-medium", "gemini-*-flash-high", "gemini-*-flash-medium", "gemini-*-hydrogen-medium"],
       "why": "mechanical, high-volume work (inventories, logs, finding usages): the cheapest model per token in the main group"
     },
     "standard": {
+      "model": "gemini-helium-high",
+      "candidates": ["gemini-helium-high", "gemini-*-helium-high", "gemini-*-neon-medium", "gemini-*-pro-medium", "gemini-*-hydrogen-medium", "gemini-*-flash-high"],
+      "why": "investigation, debugging, tests and implementation: a capable model at half the per-token cost of Neon; its claims are checked against the files and verify catches regressions"
+    },
+    "strong": {
       "model": "gemini-4-neon-medium",
-      "candidates": ["gemini-*-neon-medium", "gemini-*-pro-medium", "gemini-*-hydrogen-medium", "gemini-*-flash-high"],
-      "why": "investigation, debugging, tests and implementation: the most capable model of the main group at moderate cost; avoiding rework by the calling agent is worth more than the extra tokens"
+      "candidates": ["gemini-*-neon-medium", "gemini-*-pro-medium", "gemini-helium-high", "gemini-*-helium-high", "gemini-*-hydrogen-high"],
+      "why": "independent reviews and work where a wrong conclusion is costly: the most capable model of the main group at moderate effort (about twice the per-token cost of standard)"
     },
     "deep": {
       "model": "gemini-4-neon-high",
       "candidates": ["gemini-*-neon-high", "gemini-*-pro-high", "gemini-*-hydrogen-high", "gemini-*-neon-medium"],
-      "why": "architecture or hard reasoning: the most capable model with more reasoning effort (about 2-3x the quota of standard per run; use --tier deep for an implementation that needs it)"
+      "why": "architecture or hard reasoning: the most capable model with more reasoning effort (several times the quota of standard per run; use --tier strong or deep for an implementation that needs it)"
     },
     "argon": {
       "model": "gemini-4-argon-medium",
@@ -60,7 +66,7 @@
     "docs": "light",
     "explore": "standard",
     "bug-hunt": "standard",
-    "review": "standard",
+    "review": "strong",
     "debug": "standard",
     "tests": "standard",
     "impl": "standard",

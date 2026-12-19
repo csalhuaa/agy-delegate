@@ -41,8 +41,8 @@ agy-delegate setup
 `setup` does everything in one step, uses no quota and can be re-run safely:
 
 1. `init`: reads `agy models` and `agy /usage` and writes a model policy for **your** plan. On the free plan
-   (Hydrogen + Flash) Hydrogen takes the standard and deep tiers; on Pro, Neon, with Hydrogen (half Neon's price
-   per token) as the light tier when the plan has no Flash. Carbon, which costs more than Neon, is never picked.
+   (Hydrogen + Flash) Hydrogen takes the standard and deep tiers. On plans with Helium (half Neon's price per
+   token), Helium takes light and standard and Neon strong and deep. Carbon, which costs more than Neon, is never picked.
 2. `skill install --instructions` for every agent found on the machine (Claude Code, Codex): the skill plus a
    short "delegate by default" rule in its global instructions (`--no-instructions` to skip the rule).
 3. `doctor`: checks agy, models, permissions, quota and the installation.
@@ -124,8 +124,8 @@ local verify: `npm test` → exit 0 ✓ (auto)
 
 ### Task kinds and models
 
-`--kind` picks a tier from your policy: `explore`, `bug-hunt`, `debug`, `review`, `tests`, `impl` → standard ·
-`architecture` → deep · `logs`, `inventory`, `docs` → light. Aliases such as `implement`,
+`--kind` picks a tier from your policy: `explore`, `bug-hunt`, `debug`, `tests`, `impl` → standard · `review` →
+strong · `architecture` → deep · `logs`, `inventory`, `docs` → light. Aliases such as `implement`,
 `investigate` or `audit` are normalized. Precedence: `--model` > `--tier` > kind > mode default. Each kind also
 has a default timeout taken from real usage (implementation turns: median ~14 minutes). At most
 `quota.maxConcurrent` turns (default 3) run at once across all sessions; a further `start`/`continue` exits

@@ -52,7 +52,8 @@ if (E.FAKE_AGY_ARGS_OUT) {
 
 const model = opt('--model');
 // gemini-4-hydrogen-medium → "Gemini 4 Hydrogen (Medium)"
-const labelFor = (id) => id.replace(/^gemini-([\d.]+)-(\w+)-(\w+)$/, (_, v, fam, eff) => `Gemini ${v} ${fam[0].toUpperCase()}${fam.slice(1)} (${eff[0].toUpperCase()}${eff.slice(1)})`);
+// gemini-helium-high → "Gemini Helium (High)" (ids without a version, as in agy 1.6)
+const labelFor = (id) => id.replace(/^gemini-(?:([\d.]+)-)?(\w+)-(\w+)$/, (_, v, fam, eff) => `Gemini ${v ? `${v} ` : ''}${fam[0].toUpperCase()}${fam.slice(1)} (${eff[0].toUpperCase()}${eff.slice(1)})`);
 const settings = opt('--settings') ? JSON.parse(fs.readFileSync(opt('--settings'), 'utf8')) : {};
 const requestedConv = opt('--conversation') ?? '';
 

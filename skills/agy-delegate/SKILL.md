@@ -59,11 +59,12 @@ EOF
 ```
 - Always pass the brief with `--task-file -` and a quoted heredoc (shells may rewrite text starting with `/`).
 - `--kind` picks the model tier from the user's policy (`$B init` adapts it to their plan):
-  `explore`, `bug-hunt`, `debug`, `review`, `tests`, `impl` → standard · `architecture` → deep ·
+  `explore`, `bug-hunt`, `debug`, `tests`, `impl` → standard · `review` → strong · `architecture` → deep ·
   `logs`, `inventory`, `docs` → light. Aliases such as `implement` or `investigate` are normalized.
 - `--mode read` (default) to investigate; `--mode write` to implement, refactor or write tests.
-- `--tier deep` (about 2-3x the quota per turn) only for architecture or when a standard turn already failed on
-  a genuinely hard problem. A separate-quota fallback (e.g. Argon) only with `--tier` or `--allow-fallback` when
+- `--tier strong` (about twice the per-token cost of standard) when a standard turn already failed or a wrong
+  conclusion is costly; `--tier deep` (several times the quota) only for architecture or a genuinely hard problem
+  where strong failed. A separate-quota fallback (e.g. Argon) only with `--tier` or `--allow-fallback` when
   the user authorized it.
 - One feature or module (with its tests) per turn; split plans that span several features. At most
   `quota.maxConcurrent` turns (3 by default) run at once.

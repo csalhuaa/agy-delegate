@@ -67,7 +67,7 @@ describe('sesiones nuevas y reanudadas', () => {
     assert.equal(r.code, 0, r.err + r.out);
     assert.match(r.out, /verdict: corroborated \(1\/1/);
     assert.match(r.out, /\[✓\] F1/);
-    assert.match(r.out, /Gemini 4 Neon \(Medium\) ✓/);
+    assert.match(r.out, /Gemini Helium \(High\) ✓/);
     assert.match(r.out, /selection: kind bug-hunt → standard/);
     const a = args(sb);
     assert.ok(!a.argv.includes('--dangerously-skip-permissions'));
@@ -76,7 +76,7 @@ describe('sesiones nuevas y reanudadas', () => {
     assert.deepEqual(a.settings.trustedWorkspaces, [a.cwd]);
     assert.ok(a.argv.includes('--sandbox'));
     assert.ok(a.argv.includes('--disable-slash-commands'));
-    assert.equal(a.argv[a.argv.indexOf('--model') + 1], 'gemini-4-neon-medium');
+    assert.equal(a.argv[a.argv.indexOf('--model') + 1], 'gemini-helium-high');
     assert.ok(!a.argv.includes('--conversation'));
     assert.equal(a.sawGeminiKey, false, 'GEMINI_API_KEY no debe llegar a agy');
     // Modo directo: cwd = el repo real, con su .env y sus archivos sin seguimiento.
@@ -166,15 +166,15 @@ describe('sesiones nuevas y reanudadas', () => {
     assert.equal(cli(sb, ['outcome', runId, '--result', 'accepted', '--note', 'correcto']).code, 0);
     const r = cli(sb, ['stats', '--json']);
     // los turnos de continue heredan el kind de la sesión; agrupa por el modelo confirmado en el log
-    const g = JSON.parse(r.out).groups.find((x) => x.kind === 'bug-hunt' && x.mode === 'read' && x.model === 'Gemini 4 Neon (Medium)');
+    const g = JSON.parse(r.out).groups.find((x) => x.kind === 'bug-hunt' && x.mode === 'read' && x.model === 'Gemini Helium (High)');
     assert.ok(g && g.accepted === 1, r.out);
-    const m = JSON.parse(r.out).byModel.find((x) => x.model === 'Gemini 4 Neon (Medium)');
+    const m = JSON.parse(r.out).byModel.find((x) => x.model === 'Gemini Helium (High)');
     assert.ok(m && m.accepted === 1 && m.kind === undefined, r.out);
     // Por defecto agrupa por modelo y effort; --by kind conserva la vista por tipo de tarea.
     const human = cli(sb, ['stats']);
-    assert.match(human.out, /^\s+Gemini 4 Neon \(Medium\)\s+\d+/m);
+    assert.match(human.out, /^\s+Gemini Helium \(High\)\s+\d+/m);
     assert.doesNotMatch(human.out, /bug-hunt\s+read/);
-    assert.match(cli(sb, ['stats', '--by', 'kind']).out, /bug-hunt\s+read\s+Gemini 4 Neon \(Medium\)/);
+    assert.match(cli(sb, ['stats', '--by', 'kind']).out, /bug-hunt\s+read\s+Gemini Helium \(High\)/);
     assert.equal(cli(sb, ['stats', '--by', 'tier']).code, 2);
   });
 });
@@ -304,7 +304,7 @@ describe('permisos, modelo e integridad', () => {
     const sb = sandbox();
     const r = cli(sb, ['start', '--repo', sb.repo, '--task', 'x', '--kind', 'impl', '--mode', 'write'], { FAKE_AGY_LABEL: 'Gemini 4 Neon (Low)', FAKE_AGY_REPORT: goodReport() });
     assert.equal(r.code, 0, r.out + r.err);
-    assert.match(r.out, /Gemini 4 Neon \(Low\) ✓ ! requested gemini-4-neon-medium/);
+    assert.match(r.out, /Gemini 4 Neon \(Low\) ✓ ! requested gemini-helium-high/);
     assert.match(r.out, /^quota pace: (surplus|on-pace|behind) \(weekly \d+% left, \d+% of window ahead; 5h /m);
     assert.match(r.out, /the log confirms Gemini 4 Neon \(Low\), not the requested model/);
     const run = lastRun(sb);
@@ -420,7 +420,7 @@ describe('modo escritura', () => {
     const a = args(sb);
     assert.equal(a.settings.toolPermission, 'request-review');
     assert.equal(a.settings.agentMode, 'auto');
-    assert.equal(a.argv[a.argv.indexOf('--model') + 1], 'gemini-4-neon-medium');
+    assert.equal(a.argv[a.argv.indexOf('--model') + 1], 'gemini-helium-high');
 
     const v = cli(sb, ['verify', '--session', 'w', '--cmd', `"${process.execPath}" -e "process.exit(0)"`]);
     assert.equal(v.code, 0, v.err + v.out);
@@ -496,14 +496,16 @@ describe('selección de modelo y cuota', () => {
   test('kind/tier/modo eligen el modelo según config/models.json', () => {
     const sb = sandbox();
     cli(sb, ['start', '--repo', sb.repo, '--session', 'a', '--task', 'x', '--kind', 'logs'], { FAKE_AGY_REPORT: goodReport() });
-    assert.equal(model(sb), 'gemini-3.8-flash-high');
+    assert.equal(model(sb), 'gemini-helium-medium');
     cli(sb, ['start', '--repo', sb.repo, '--session', 'b', '--task', 'x', '--tier', 'deep'], { FAKE_AGY_REPORT: goodReport() });
     assert.equal(model(sb), 'gemini-4-neon-high');
     cli(sb, ['start', '--repo', sb.repo, '--session', 'c', '--task', 'x'], { FAKE_AGY_REPORT: goodReport() });
-    assert.equal(model(sb), 'gemini-4-neon-medium');
+    assert.equal(model(sb), 'gemini-helium-high');
+    cli(sb, ['start', '--repo', sb.repo, '--session', 'r', '--task', 'x', '--kind', 'review'], { FAKE_AGY_REPORT: goodReport() });
+    assert.equal(model(sb), 'gemini-4-neon-medium', 'review → strong: Neon');
     // continue conserva el modelo de la sesión aunque la tabla cambie
     cli(sb, ['continue', '--session', 'a', '--task', 'y'], { FAKE_AGY_REPORT: goodReport() });
-    assert.equal(model(sb), 'gemini-3.8-flash-high');
+    assert.equal(model(sb), 'gemini-helium-medium');
     assert.equal(cli(sb, ['start', '--repo', sb.repo, '--session', 'd', '--task', 'x', '--tier', 'nope']).code, 2);
   });
 
@@ -535,7 +537,7 @@ describe('selección de modelo y cuota', () => {
   test('con cuota disponible, --allow-argon no cambia nada (no es una preferencia)', () => {
     const sb = sandbox();
     cli(sb, ['start', '--repo', sb.repo, '--task', 'x', '--allow-argon'], { FAKE_AGY_REPORT: goodReport() });
-    assert.equal(model(sb), 'gemini-4-neon-medium');
+    assert.equal(model(sb), 'gemini-helium-high');
   });
 
   test('log revela un Gemini de otro grupo de cuota: abortado', () => {

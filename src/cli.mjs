@@ -21,13 +21,13 @@ import { lang, tr } from './i18n.mjs';
 
 const PKG = readJson(path.join(ROOT, 'package.json'));
 // agy versions whose log and stream formats this release was tested against (the parsers depend on them).
-const TESTED_AGY = ['1.5.14', '1.5.15', '1.5.16', '1.5.17', '1.5.18'];
+const TESTED_AGY = ['1.5.14', '1.5.15', '1.5.16', '1.5.17', '1.5.18', '1.5.19', '1.5.20', '1.5.21', '1.6.1'];
 
 const HELP_EN = `agy-delegate ${PKG.version} — delegate engineering work to Gemini (Antigravity CLI) in your repository
 
 Agent commands (plain output for Claude Code, Codex or any agent with a shell):
   start     --repo DIR (--task TEXT | --task-file F|-) [--session NAME] [--mode read|write]
-            [--kind KIND] [--tier light|standard|deep|argon] [--model ID] [--allow-fallback]
+            [--kind KIND] [--tier light|standard|strong|deep|argon] [--model ID] [--allow-fallback]
             [--timeout SEC] [--conversation UUID] [--isolation direct|copy]
             [--exclude PATH]... [--link node_modules]...        (copy isolation only)
   continue  --session NAME (--task ... | --task-file ...) [--timeout SEC] [--force-turn]
@@ -60,7 +60,7 @@ const HELP_ES = `agy-delegate ${PKG.version} — delega trabajo de ingeniería e
 
 Comandos para el agente (salida plana para Claude Code, Codex o cualquier agente con shell):
   start     --repo DIR (--task TEXTO | --task-file F|-) [--session NOMBRE] [--mode read|write]
-            [--kind TIPO] [--tier light|standard|deep|argon] [--model ID] [--allow-fallback]
+            [--kind TIPO] [--tier light|standard|strong|deep|argon] [--model ID] [--allow-fallback]
             [--timeout SEG] [--conversation UUID] [--isolation direct|copy]
             [--exclude RUTA]... [--link node_modules]...        (solo aislamiento copy)
   continue  --session NOMBRE (--task ... | --task-file ...) [--timeout SEG] [--force-turn]
